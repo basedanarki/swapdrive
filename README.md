@@ -43,12 +43,12 @@ brew install basedanarki/tap/swapdrive
 curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh | sh
 ```
 
-**Cargo (prebuilt via `cargo-binstall`, or build from source):**
+**Cargo (`crates.io` or prebuilt via `cargo-binstall`):**
 
 ```sh
-cargo binstall --git https://github.com/basedanarki/swapdrive swapdrive
-# or build from source:
-cargo install --git https://github.com/basedanarki/swapdrive.git --locked
+cargo binstall swapdrive
+# or build from crates.io:
+cargo install swapdrive --locked
 ```
 
 Analyze your repo, write `swapdrive.toml`, sync agent instructions, and check readiness:
