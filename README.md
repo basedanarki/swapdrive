@@ -6,6 +6,87 @@ SwapDrive keeps code, active deliverables, and mirrored folders hot on your loca
 
 ![SwapDrive head-to-head S3 benchmark](docs/benchmark.png)
 
+## Quick Start
+
+### Option 1: Let your agent onboard a repo
+
+Paste this prompt into Claude Code, Codex, Cursor, or any coding agent inside the repository you want to manage:
+
+```text
+Set up SwapDrive (`swapdrive` CLI) for this repository and align with me on the storage policy before modifying heavy files:
+
+1. Check that `swapdrive --version` is available (if missing, install from https://github.com/basedanarki/swapdrive).
+2. Run `swapdrive onboard --json` (read-only) to inspect top-level directories, APFS/reflink clone savings, git-tracked vs untracked heavy folders, and estimated R2/S3 storage cost.
+3. Show me a short table of the largest folders and ask me 3 concise questions before writing config:
+   - Which folders should be `keep` (local only), `mirror` (backed up to R2/S3 and never evicted), or `offload` (evicted to `.offloaded` stubs when cold)?
+   - What `hot_cap_bytes` / `low_water_bytes` and bucket/auth config should we use?
+   - Should we install the automatic background `swapdrive auto --execute` schedule (`swapdrive schedule install`)?
+4. Once I confirm, write `swapdrive.toml`, register the drive (`swapdrive drives add <name> swapdrive.toml`), and run `swapdrive agent setup --write` so our agent instructions (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, `.agents/skills/`, `.gitignore`) stay in sync.
+5. Run `swapdrive doctor --remote --json` to verify config, credentials, `.gitignore`, free-disk floor, and agent files.
+6. Dry-run first (`swapdrive sync`, `swapdrive push <targets> --skip-keep --evict`), verify zero broken previews/tests, then execute and install the background schedule if approved.
+7. Never commit or print credentials, API keys, presigned URLs, or 32-hex Cloudflare account IDs.
+```
+
+You can also print this prompt from the CLI at any time with `swapdrive agent prompt`.
+
+### Option 2: Manual install and setup
+
+Install from source (Rust 1.80+):
+
+```sh
+git clone https://github.com/basedanarki/swapdrive.git
+cd swapdrive
+cargo build --release
+mkdir -p ~/.local/bin
+cp target/release/swapdrive ~/.local/bin/swapdrive
+```
+
+Analyze your repo, write `swapdrive.toml`, sync agent instructions, and check readiness:
+
+```sh
+# Read-only analysis of folder sizes, clone savings, git-tracked vs scratch dirs, and R2 cost
+swapdrive onboard
+
+# Write a tailored swapdrive.toml and register the drive
+swapdrive onboard --write --bucket my-project-r2 --register
+
+# Idempotently update AGENTS.md, CLAUDE.md, .cursor/rules/swapdrive.mdc,
+# .agents/skills/<drive>-swapdrive/SKILL.md, .github/copilot-instructions.md, and .gitignore
+swapdrive agent setup --write
+
+# Run 10-point readiness check (config, gitignore, agent docs, auth, disk floor, WAL, stubs, schedule)
+swapdrive doctor --remote
+```
+
+Day-to-day commands:
+
+```sh
+# Back up mirror_paths without eviction (dry-run by default; add --execute to run)
+swapdrive sync --execute
+swapdrive sync --restore-missing --execute
+
+# Offload heavy scratch folders to .offloaded stubs (skipping keep_local, mirrors, pins, open files)
+swapdrive push work/renders --skip-keep --evict            # dry-run
+swapdrive push work/renders --skip-keep --execute --evict  # upload, verify, WAL-evict
+
+# Preview unique deduplicated pull size and free-disk headroom, then restore
+swapdrive pull work/renders --dry-run --json
+swapdrive pull work/renders/shot01.mp4                     # 1 HTTP Range GET if packed
+
+# Inspect, rename, or remove stubs safely (never mv/rm .offloaded manually)
+swapdrive ls work/ --stubs-only
+swapdrive info work/renders/shot01.mp4
+swapdrive mv work/renders/old.mp4 work/renders/new.mp4
+swapdrive rm work/renders/unused.mp4 --execute
+
+# One-shot maintenance: reconcile WAL + sync mirrors + enforce hot cap + local GC
+swapdrive auto --execute
+
+# Activate automatic background maintenance (macOS launchd / Linux systemd --user)
+swapdrive schedule install
+swapdrive schedule status
+```
+
 ## Why SwapDrive
 
 - **Built for AI agents and tight SSDs:** Explicit `.offloaded` JSON stubs tell both humans and coding agents exactly where an archived file lives, its exact byte size and SHA-256, and how to pull it safely. Unlike invisible OS placeholders (`FileProvider`, `fanotify`), a stray `rg` or indexer can never silently hydrate 40 GiB onto your laptop.
@@ -40,87 +121,13 @@ Reproduce on your own machine (auto-detects any installed competitors, exports a
 swapdrive bench compare --rounds 3 --html benchmark.html
 ```
 
-## Install
-
-```sh
-git clone https://github.com/basedanarki/swapdrive.git
-cd swapdrive
-cargo build --release
-mkdir -p ~/.local/bin
-cp target/release/swapdrive ~/.local/bin/swapdrive
-```
-
-## Quick Start
-
-### 1. Analyze a repo and generate `swapdrive.toml`
-
-```sh
-# Read-only analysis of folder sizes, clone savings, git-tracked vs scratch dirs, and R2 cost
-swapdrive onboard
-
-# Or emit structured JSON for an AI agent to review with you
-swapdrive onboard --json
-
-# Write a tailored swapdrive.toml and register the drive
-swapdrive onboard --write --bucket my-project-r2 --register
-```
-
-### 2. Wire AI agent harnesses and verify readiness
-
-```sh
-# Auto-detects and idempotently updates AGENTS.md, CLAUDE.md, .cursor/rules/swapdrive.mdc,
-# .agents/skills/<drive>-swapdrive/SKILL.md, .github/copilot-instructions.md, and .gitignore
-swapdrive agent setup --write
-
-# Run 10-point readiness check (config, gitignore, harness docs, auth, disk floor, WAL, stubs, schedule)
-swapdrive doctor --remote
-```
-
-### 3. Mirror backup, offload, restore, and automate
-
-```sh
-# Back up mirror_paths without eviction (dry-run by default; add --execute to run)
-swapdrive sync --execute
-swapdrive sync --restore-missing --execute
-
-# Offload heavy scratch folders to .offloaded stubs (skipping keep_local, mirrors, pins, open files)
-swapdrive push work/renders --skip-keep --evict            # dry-run
-swapdrive push work/renders --skip-keep --execute --evict  # upload, verify, WAL-evict
-
-# Preview unique deduplicated pull size and free-disk headroom, then restore
-swapdrive pull work/renders --dry-run --json
-swapdrive pull work/renders/shot01.mp4                     # 1 HTTP Range GET if packed
-
-# Inspect, rename, or remove stubs safely (never mv/rm .offloaded manually)
-swapdrive ls work/ --stubs-only
-swapdrive info work/renders/shot01.mp4
-swapdrive mv work/renders/old.mp4 work/renders/new.mp4
-swapdrive rm work/renders/unused.mp4 --execute
-
-# One-shot maintenance: reconcile WAL + sync mirrors + enforce hot cap + local GC
-swapdrive auto --execute
-
-# Activate automatic background maintenance (macOS launchd / Linux systemd --user)
-swapdrive schedule install
-swapdrive schedule status
-```
-
-### 4. Onboard other repos from any AI thread
-
-Emit a copy-pasteable prompt for another agent thread so it inspects that repo, asks you 3 concrete policy questions, configures `swapdrive.toml`, wires its harnesses, and verifies everything with `swapdrive doctor`:
-
-```sh
-swapdrive agent prompt --mode onboard
-swapdrive agent prompt --mode migrate
-```
-
 ## Policy Model (`swapdrive.toml`)
 
 See [examples/media-studio.toml](examples/media-studio.toml), [examples/ml-research.toml](examples/ml-research.toml), and [examples/folder-mirror.toml](examples/folder-mirror.toml).
 
 Precedence from highest to lowest:
 
-1. Hardcoded control files (`swapdrive.toml`, `.swapdrive/**`, legacy `cold.toml`, `.cold/**`, `budget.never_offload`) always stay local.
+1. Hardcoded control files (`swapdrive.toml`, `.swapdrive/**`, `budget.never_offload`) always stay local.
 2. Ordered `[[policy.rules]]` match globs plus optional `min_bytes` / `max_bytes` and set `action = "keep" | "mirror" | "offload"`, optional `pack`, and optional `min_idle_hours`.
 3. `budget.mirror_paths` stay local, back up via `swapdrive sync` / `swapdrive auto`, and are never evicted (even with `--force-keep-local`).
 4. `budget.keep_local` stay local only.
