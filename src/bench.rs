@@ -427,13 +427,9 @@ async fn bench_remote_ro(root: &Path, cfg: &SwapConfig) -> Result<RemoteBenchRes
         let hm = th.elapsed().as_secs_f64() * 1000.0;
 
         let end = s.size.min(65536);
-        let rm = match {
-            let tr = Instant::now();
-            client.get_range_bytes(&s.key, 0, end).await.map(|_| tr.elapsed().as_secs_f64() * 1000.0)
-        } {
-            Ok(v) => Some(round2(v)),
-            Err(_) => None,
-        };
+        let tr = Instant::now();
+        let range_res = client.get_range_bytes(&s.key, 0, end).await;
+        let rm = range_res.ok().map(|_| round2(tr.elapsed().as_secs_f64() * 1000.0));
         (Some(s.key.clone()), Some(round2(hm)), rm)
     } else {
         (None, None, None)

@@ -77,6 +77,7 @@ pub struct StateDb {
     has_mirror_table: bool,
 }
 
+#[allow(clippy::let_and_return)]
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;

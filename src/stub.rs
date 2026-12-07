@@ -171,7 +171,6 @@ pub fn append_journal_batch(journal_path: &Path, records: &[serde_json::Value]) 
         buf.push(b'\n');
     }
     let mut f = OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .custom_flags(libc::O_NOFOLLOW)

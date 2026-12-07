@@ -227,8 +227,8 @@ async fn restore_missing_mirrors(
         .unwrap_or(cfg.transfer.download_concurrency)
         .clamp(1, 64);
     let sem = Arc::new(Semaphore::new(conc));
-    let pack_cache: Arc<Mutex<HashMap<String, (PathBuf, Arc<fs::File>)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type PackCache = HashMap<String, (PathBuf, Arc<fs::File>)>;
+    let pack_cache: Arc<Mutex<PackCache>> = Arc::new(Mutex::new(HashMap::new()));
     let pack_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut pack_counts: HashMap<String, usize> = HashMap::new();
@@ -305,7 +305,8 @@ async fn restore_missing_mirrors(
     if !clone_jobs.is_empty() {
         let root_c = root.to_path_buf();
         let ts_c = ts.clone();
-        let outcomes: Vec<std::result::Result<(u64, Option<PathBuf>, Option<HashRecord>), RefusedRow>> =
+        type CloneOutcome = std::result::Result<(u64, Option<PathBuf>, Option<HashRecord>), RefusedRow>;
+        let outcomes: Vec<CloneOutcome> =
             tokio::task::spawn_blocking(move || {
                 clone_jobs
                     .into_par_iter()

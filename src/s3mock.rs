@@ -244,7 +244,7 @@ fn md5_hex(input: &[u8]) -> String {
         0xeb86d391,
     ];
     let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((input.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(input);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -253,7 +253,7 @@ fn md5_hex(input: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([
@@ -395,6 +395,7 @@ async fn read_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_response<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     status: u16,
@@ -837,7 +838,8 @@ async fn dispatch(
         "GET" => {
             let range_hdr = headers.get("range").cloned();
             let op = obj_path.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<Option<(u64, i64, Option<(u64, u64)>, Vec<u8>)>> {
+            type GetObjectResult = Option<(u64, i64, Option<(u64, u64)>, Vec<u8>)>;
+            let res = tokio::task::spawn_blocking(move || -> Result<GetObjectResult> {
                 let Ok(md) = fs::symlink_metadata(&op) else {
                     return Ok(None);
                 };

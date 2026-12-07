@@ -791,14 +791,13 @@ pub fn stubs_under(target: &Path, suffix: &str) -> Vec<PathBuf> {
                 if !is_mount_point_fast(&p, &m, root_dev, &mounts) {
                     stack.push(p);
                 }
-            } else if m.is_file() {
-                if p.file_name()
+            } else if m.is_file()
+                && p.file_name()
                     .and_then(|s| s.to_str())
                     .map(|n| n.ends_with(suffix))
                     .unwrap_or(false)
-                {
-                    out.push(p);
-                }
+            {
+                out.push(p);
             }
         }
     }

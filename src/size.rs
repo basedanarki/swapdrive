@@ -58,7 +58,7 @@ impl ByteSize {
             ("MiB", 1u64 << 20),
             ("KiB", 1u64 << 10),
         ] {
-            if b % div == 0 {
+            if b.is_multiple_of(div) {
                 return format!("{}{unit}", b / div);
             }
         }
@@ -68,7 +68,7 @@ impl ByteSize {
             ("MB", 1_000_000u64),
             ("KB", 1_000u64),
         ] {
-            if b % div == 0 {
+            if b.is_multiple_of(div) {
                 return format!("{}{unit}", b / div);
             }
         }

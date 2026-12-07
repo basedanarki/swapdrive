@@ -83,6 +83,7 @@ impl RateLimiter {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum BackendImpl {
     ObjectStore(Arc<dyn ObjectStore>),
     Rclone {

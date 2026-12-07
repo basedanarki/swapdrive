@@ -682,8 +682,10 @@ mod open_file_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
     use std::process::Command;
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::io::Write;
     use tempfile::TempDir;
 

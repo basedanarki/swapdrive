@@ -148,12 +148,14 @@ pub fn build_verified_pack(
     unreachable!()
 }
 
+type PackBuildSuccess = (String, u64, HashMap<String, (u64, u64)>);
+
 fn write_pack_once(
     dest_path: &Path,
     members: &[PackMemberInput],
     compression: PackCompression,
     level: i32,
-) -> Result<std::result::Result<(String, u64, HashMap<String, (u64, u64)>), usize>> {
+) -> Result<std::result::Result<PackBuildSuccess, usize>> {
     let raw = File::create(dest_path)
         .with_context(|| format!("failed creating pack {}", dest_path.display()))?;
     let buffered = BufWriter::with_capacity(1 << 20, raw);

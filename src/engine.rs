@@ -459,7 +459,8 @@ pub fn build_plan(root: &Path, cfg: &SwapConfig, limit: usize) -> Result<PlanRep
     let mut ino_blocked: HashSet<(u64, u64)> = HashSet::new();
 
     let mut units: Vec<(f64, String, Vec<Candidate>)> = Vec::new();
-    let mut clone_elig: HashMap<String, Vec<(Candidate, (u64, u64), u64)>> = HashMap::new();
+    type CloneEligEntry = (Candidate, (u64, u64), u64);
+    let mut clone_elig: HashMap<String, Vec<CloneEligEntry>> = HashMap::new();
     let mut hardlink_elig: HashMap<(u64, u64), Vec<Candidate>> = HashMap::new();
 
     let age_cap = (cfg.budget.age_cap_days.max(1) * 86400) as f64;
@@ -1486,7 +1487,7 @@ pub(crate) async fn run_push_inner(
         }
     }
     if !force_pack && pack_pool.len() < cfg.layout.pack_min_files {
-        standalone_list.extend(pack_pool.drain(..));
+        standalone_list.append(&mut pack_pool);
     }
 
     if !execute {
@@ -1623,7 +1624,7 @@ pub(crate) async fn run_push_inner(
                 failed.push(RefusedRow { path: rel, why: msg });
             }
         }
-        if standalone_total >= 10 && (standalone_done % 15 == 0 || standalone_done == standalone_total) {
+        if standalone_total >= 10 && (standalone_done.is_multiple_of(15) || standalone_done == standalone_total) {
             eprintln!(
                 "[swapdrive] standalone {standalone_done}/{standalone_total} ({} uploaded, {:.1}s)",
                 crate::size::ByteSize::format_binary(uploaded_bytes),
@@ -1986,7 +1987,7 @@ pub(crate) async fn run_push_inner(
                 }
             }
             let done = ((cidx + 1) * EVICT_CHUNK).min(total_elig);
-            if total_elig >= 2048 && (done % 4096 == 0 || done == total_elig) {
+            if total_elig >= 2048 && (done.is_multiple_of(4096) || done == total_elig) {
                 eprintln!(
                     "[swapdrive] evicted {done}/{total_elig} ({:.1}s)",
                     t0.elapsed().as_secs_f64()
@@ -2305,8 +2306,8 @@ pub async fn run_pull(
         .unwrap_or(cfg.transfer.download_concurrency)
         .clamp(1, 64);
     let sem = Arc::new(Semaphore::new(conc));
-    let pack_cache: Arc<Mutex<HashMap<String, (PathBuf, Arc<fs::File>)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type PackCache = HashMap<String, (PathBuf, Arc<fs::File>)>;
+    let pack_cache: Arc<Mutex<PackCache>> = Arc::new(Mutex::new(HashMap::new()));
     let pack_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Arc::new(Mutex::new(HashMap::new()));
     let pack_counts = Arc::new(pack_counts_map);
     let cfg_arc = Arc::new(cfg.clone());
@@ -2671,6 +2672,7 @@ fn pull_clone_from_verified(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pull_one(
     root: &Path,
     cfg: &SwapConfig,
@@ -3056,6 +3058,7 @@ pub struct VerifyReport {
     pub elapsed_ms: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_verify(
     root: &Path,
     cfg: &SwapConfig,

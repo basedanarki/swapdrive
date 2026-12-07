@@ -2,7 +2,9 @@ use crate::apfs::{host_free_bytes, private_bytes};
 use crate::auth::check_auth;
 use crate::config::{DriveRegistry, Preset, SwapConfig};
 use crate::db::StateDb;
-use crate::engine::{render_launchd_plist, run_verify};
+#[cfg(target_os = "macos")]
+use crate::engine::render_launchd_plist;
+use crate::engine::run_verify;
 use crate::error::SwapError;
 use crate::ops::render_agent_docs;
 use crate::size::ByteSize;
@@ -344,7 +346,7 @@ pub fn run_onboard(
             });
         }
     }
-    folders.sort_by(|a, b| b.private_bytes.cmp(&a.private_bytes));
+    folders.sort_by_key(|b| std::cmp::Reverse(b.private_bytes));
 
     let preset = preset_override.unwrap_or_else(|| {
         let total_heavy: u64 = folders.iter().map(|f| f.heavy_media_files).sum();
@@ -362,7 +364,7 @@ pub fn run_onboard(
         .map(|b| b.as_u64())
         .unwrap_or_else(|| {
             let headroom = keep_plus_mirror.saturating_mul(15) / 10;
-            headroom.max(4 << 30).min(32 << 30)
+            headroom.clamp(4 << 30, 32 << 30)
         });
     let suggested_low = (suggested_cap * 75) / 100;
     let est_remote = est_offload.saturating_add(est_mirror);
