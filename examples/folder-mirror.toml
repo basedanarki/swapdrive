@@ -1,0 +1,42 @@
+# swapdrive.toml - Folder Mirror Backup Preset (Google Drive Alternative)
+# Backs up selected folders to private R2/S3 with SHA-256 verification and APFS/reflink dedup.
+# Never evicts local files (budget.enabled = false). Restore deleted copies with `swapdrive sync --restore-missing --execute`.
+
+version = 1
+
+[drive]
+name = "work-mirror"
+root = "."
+
+[backend]
+kind = "r2"
+bucket = "my-work-mirror"
+region = "auto"
+
+[auth.ro]
+source = "env_then_keychain"
+env_file = "~/.config/work-mirror/r2-ro.env"
+keychain_prefix = "work-mirror-r2-ro"
+
+[auth.rw]
+source = "env_then_keychain"
+env_file = "~/.config/work-mirror/r2-rw.env"
+keychain_prefix = "work-mirror-r2-rw"
+
+[layout]
+mode = "hybrid"
+pack_enabled = true
+pack_min_files = 4
+standalone_min_bytes = "2MiB"
+pack_max_bytes = "128MiB"
+pack_compression = "none"
+
+[budget]
+enabled = false
+min_host_free_bytes = "20GiB"
+mirror_paths = ["docs", "assets", "exports", "notes"]
+
+[schedule]
+launchd_label = "com.swapdrive.drive-work-mirror"
+interval_seconds = 14400
+run_at_load = true

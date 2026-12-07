@@ -1,0 +1,72 @@
+# swapdrive.toml - Media / Video / 3D Studio Preset
+# Keeps code, project files, and final deliverables hot & mirrored to R2/S3.
+# Offloads heavy intermediate renders, frame sequences, and scratch trees to .offloaded stubs.
+
+version = 1
+
+[drive]
+name = "media-studio"
+root = "."
+scan_root = "."
+state_dir = ".swapdrive/state"
+journal_path = ".swapdrive/offload-journal.jsonl"
+stop_file = ".swapdrive/STOP"
+stub_suffix = ".offloaded"
+agent = "swapdrive-cli"
+
+[backend]
+kind = "r2"
+bucket = "my-media-studio"
+prefix = ""
+region = "auto"
+bucket_must_be_private = true
+
+[auth.ro]
+source = "env_then_keychain"
+env_file = "~/.config/media-studio/r2-ro.env"
+keychain_prefix = "media-studio-r2-ro"
+
+[auth.rw]
+source = "env_then_keychain"
+env_file = "~/.config/media-studio/r2-rw.env"
+keychain_prefix = "media-studio-r2-rw"
+
+[layout]
+mode = "hybrid"
+pack_enabled = true
+pack_min_files = 4
+standalone_min_bytes = "4MiB"
+pack_max_bytes = "128MiB"
+pack_compression = "none"
+pack_globs = ["work/**", "renders/scratch/**"]
+faststart_check = true
+
+[transfer]
+engine = "native"
+upload_concurrency = 8
+download_concurrency = 16
+multipart_threshold_bytes = "32MiB"
+multipart_chunk_bytes = "16MiB"
+multipart_part_concurrency = 6
+range_download_threshold_bytes = "24MiB"
+range_download_chunk_bytes = "16MiB"
+range_download_concurrency = 8
+verify_after_put = "checksum"
+
+[budget]
+enabled = true
+hot_cap_bytes = "16GiB"
+low_water_bytes = "12GiB"
+min_host_free_bytes = "40GiB"
+refetch_hold_hours = 48.0
+settle_seconds = 900
+check_open_files = true
+eviction_order = "coldest_largest"
+keep_local = ["*.md", "*.toml", "*.json", "*.py", "*.ts", "*.js", "*.html", "*.css", ".agents/**", ".claude/**"]
+mirror_paths = ["deliverables", "versions", "docs"]
+never_offload = ["swapdrive.toml", ".swapdrive/**", "cold.toml", ".cold/**"]
+
+[schedule]
+launchd_label = "com.swapdrive.drive-media-studio"
+interval_seconds = 21600
+run_at_load = false

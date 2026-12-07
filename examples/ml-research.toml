@@ -1,0 +1,53 @@
+# swapdrive.toml - ML / Research Workspace Preset
+# Deduplicated CAS storage with gzip packs and full readback SHA verification.
+
+version = 1
+
+[drive]
+name = "ml-research"
+root = "."
+
+[backend]
+kind = "r2"
+bucket = "my-ml-research"
+region = "auto"
+
+[auth.ro]
+source = "env_then_keychain"
+env_file = "~/.config/ml-research/r2-ro.env"
+keychain_prefix = "ml-research-r2-ro"
+
+[auth.rw]
+source = "env_then_keychain"
+env_file = "~/.config/ml-research/r2-rw.env"
+keychain_prefix = "ml-research-r2-rw"
+
+[layout]
+mode = "cas"
+pack_enabled = true
+pack_min_files = 8
+standalone_min_bytes = "2MiB"
+pack_max_bytes = "256MiB"
+pack_compression = "gzip"
+
+[transfer]
+engine = "native"
+upload_concurrency = 8
+download_concurrency = 12
+verify_after_put = "readback_sha"
+min_bytes_per_sec = 100000
+
+[budget]
+enabled = true
+hot_cap_bytes = "25GiB"
+low_water_bytes = "20GiB"
+min_host_free_bytes = "40GiB"
+check_open_files = true
+keep_local = ["*.py", "*.rs", "*.md", "*.toml", "*.yaml", "*.json"]
+mirror_paths = ["papers", "configs", "checkpoints/best"]
+
+[[policy.rules]]
+match = ["runs/**/checkpoints/**"]
+min_bytes = "100MiB"
+action = "offload"
+min_idle_hours = 6.0
