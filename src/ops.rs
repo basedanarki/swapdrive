@@ -1377,15 +1377,7 @@ pub fn run_rm(
     })
 }
 
-// ---------- Drop-in Agent Docs (`cold agent init`) ----------
-
-#[derive(Clone, Debug, Serialize)]
-pub struct AgentDocs {
-    pub drive: String,
-    pub agents_md_snippet: String,
-    pub skill_md: String,
-    pub written_paths: Vec<String>,
-}
+// ---------- Drop-in Agent Docs (`swapdrive agent setup`) ----------
 
 pub fn render_agent_docs(cfg: &SwapConfig) -> (String, String) {
     let name = &cfg.drive.name;
@@ -1456,50 +1448,4 @@ Drive `{name}` stores offloaded objects in `{bucket}` with hot cap `{cap}` and h
 8. Never log or paste presigned URLs (`swapdrive url`), credentials, or 32-hex account IDs.\n"
     );
     (snippet, skill)
-}
-
-pub fn write_agent_docs(
-    root: &Path,
-    cfg: &SwapConfig,
-    force: bool,
-) -> Result<AgentDocs> {
-    let (snippet, skill) = render_agent_docs(cfg);
-    let skill_rel = format!(".agents/skills/{}-swapdrive/SKILL.md", cfg.drive.name);
-    let skill_abs = root.join(&skill_rel);
-    if skill_abs.exists() && !force {
-        return Err(SwapError::refused(format!(
-            "{skill_rel} already exists; pass --force to overwrite"
-        )));
-    }
-    if let Some(parent) = skill_abs.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&skill_abs, &skill)?;
-    let mut written = vec![skill_rel];
-
-    let agents_abs = root.join("AGENTS.md");
-    let marker = format!("## SwapDrive Storage (`swapdrive` CLI, drive `{}`)", cfg.drive.name);
-    if agents_abs.is_file() {
-        let cur = fs::read_to_string(&agents_abs)?;
-        if !cur.contains(&marker) {
-            let mut next = cur;
-            if !next.ends_with('\n') {
-                next.push('\n');
-            }
-            next.push('\n');
-            next.push_str(&snippet);
-            fs::write(&agents_abs, next)?;
-            written.push("AGENTS.md".into());
-        }
-    } else {
-        fs::write(&agents_abs, format!("# Agent Instructions\n\n{snippet}"))?;
-        written.push("AGENTS.md".into());
-    }
-
-    Ok(AgentDocs {
-        drive: cfg.drive.name.clone(),
-        agents_md_snippet: snippet,
-        skill_md: skill,
-        written_paths: written,
-    })
 }

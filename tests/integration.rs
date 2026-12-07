@@ -810,10 +810,88 @@ pack_compression = "none"
 
     // agent init --write generates AGENTS.md + SKILL.md without absolute home paths.
     let agent = run_cold_json(&root, &["agent", "init", "--write"]);
-    assert_eq!(agent["written_paths"].as_array().unwrap().len(), 2);
+    assert!(agent["written_paths"].as_array().unwrap().len() >= 2);
     let agents_md = fs::read_to_string(root.join("AGENTS.md")).unwrap();
     assert!(agents_md.contains("swapdrive pull <path> --dry-run --json"));
     assert!(!agents_md.contains("/Users/"));
+    // Re-running agent setup is idempotent (no duplicated marker blocks).
+    let _ = run_cold_json(&root, &["agent", "setup", "--write"]);
+    let agents_md_2 = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert_eq!(agents_md_2.matches("<!-- swapdrive:start -->").count(), 1);
+}
+
+#[test]
+fn onboard_doctor_prompt_and_builtin_s3_bench_compare() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::create_dir_all(root.join("work/renders")).unwrap();
+    fs::create_dir_all(root.join(".cursor")).unwrap();
+    fs::write(root.join("docs/guide.md"), b"# Guide\n").unwrap();
+    fs::write(root.join("work/renders/a.mp4"), vec![0x42u8; 200 * 1024]).unwrap();
+
+    // Onboard analysis + write swapdrive.toml
+    let ob = run_cold_json(&root, &["onboard", "--write", "--bucket", "demo-bkt"]);
+    assert!(root.join("swapdrive.toml").is_file());
+    assert!(ob["suggested_mirror_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "docs"));
+
+    // Multi-harness setup detects .cursor and writes AGENTS.md, .cursor/rules/swapdrive.mdc, SKILL.md, .gitignore
+    let setup = run_cold_json(&root, &["agent", "setup", "--write"]);
+    assert!(setup["written_paths"].as_array().unwrap().len() >= 4);
+    assert!(root.join(".cursor/rules/swapdrive.mdc").is_file());
+    assert!(fs::read_to_string(root.join(".gitignore"))
+        .unwrap()
+        .contains(".swapdrive/"));
+
+    // Prompt command emits clean onboarding prompt
+    let prompt = run_cold_json(&root, &["agent", "prompt", "--mode", "onboard"]);
+    assert!(prompt["prompt"].as_str().unwrap().contains("swapdrive onboard --json"));
+
+    // Doctor runs cleanly on a local drive
+    let local_tmp = TempDir::new().unwrap();
+    let lroot = local_tmp.path().canonicalize().unwrap();
+    setup_local_drive(&lroot, "");
+    let _ = run_cold_json(&lroot, &["agent", "setup", "--write"]);
+    let doc = run_cold_json(&lroot, &["doctor"]);
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["fail_count"], 0);
+
+    // Built-in zero-dependency Rust S3 loopback benchmark (`bench compare --html`)
+    let html_out = lroot.join("bench.html");
+    let cmp = run_cold_json(
+        &lroot,
+        &[
+            "bench",
+            "compare",
+            "--rounds",
+            "1",
+            "--small-count",
+            "16",
+            "--small-kib",
+            "8",
+            "--big-mib",
+            "8",
+            "--tools",
+            "swapdrive,swapdrive-mirror",
+            "--html",
+            html_out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(cmp["tools"]["swapdrive"]["errors"], 0);
+    assert_eq!(cmp["tools"]["swapdrive-mirror"]["errors"], 0);
+    assert_eq!(
+        cmp["tools"]["swapdrive"]["wire"]["small_1file_pull"]["requests"],
+        1
+    );
+    assert_eq!(
+        cmp["tools"]["swapdrive"]["wire"]["small_1file_pull"]["rx_bytes"],
+        8 * 1024
+    );
+    assert!(html_out.is_file());
 }
 
 

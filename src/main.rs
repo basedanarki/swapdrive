@@ -1,15 +1,18 @@
 mod apfs;
 mod auth;
 mod bench;
+mod compare;
 mod config;
 mod db;
 mod engine;
 mod error;
 mod hash;
 mod mount;
+mod onboard;
 mod ops;
 mod pack;
 mod remote;
+mod s3mock;
 mod scan;
 mod size;
 mod stub;
@@ -185,6 +188,38 @@ enum Cmd {
         #[arg(long)]
         execute: bool,
     },
+    /// Analyze a repository and recommend keep/mirror/offload folders, hot cap, and human questions (or --write swapdrive.toml)
+    Onboard {
+        /// Target repository directory (default: current working directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long, value_enum)]
+        preset: Option<Preset>,
+        /// Write recommended swapdrive.toml
+        #[arg(long)]
+        write: bool,
+        #[arg(long)]
+        force: bool,
+        /// Also register the drive in ~/.config/swapdrive/drives.toml
+        #[arg(long)]
+        register: bool,
+        /// Extra folders to mark as mirror_paths (repeatable)
+        #[arg(long = "mirror")]
+        mirrors: Vec<String>,
+        /// Override suggested hot_cap_bytes (e.g. 16GiB)
+        #[arg(long)]
+        hot_cap: Option<String>,
+    },
+    /// 10-point readiness check: config, registry, .gitignore, harness docs, auth, disk floor, WAL, stubs, schedule
+    Doctor {
+        /// Also verify stubs against remote R2/S3 bucket
+        #[arg(long)]
+        remote: bool,
+    },
     /// Configure AI agent harnesses (AGENTS.md, CLAUDE.md, Cursor, skills, .gitignore) and emit onboarding prompts
     Agent {
         #[command(subcommand)]
@@ -221,8 +256,10 @@ enum Cmd {
         #[command(subcommand)]
         action: MountAction,
     },
-    /// Passive read-only and synthetic local benchmarks (zero mutation to project files)
+    /// Passive local benchmarks or zero-dependency head-to-head S3 comparison (`swapdrive bench compare`)
     Bench {
+        #[command(subcommand)]
+        action: Option<BenchAction>,
         #[arg(long, value_enum, default_value_t = bench::BenchSuite::All)]
         suite: bench::BenchSuite,
         #[arg(long, default_value = "64MiB")]
@@ -237,7 +274,7 @@ enum Cmd {
         #[command(subcommand)]
         action: AuthAction,
     },
-    /// Print a macOS launchd plist for scheduled budget enforcement
+    /// Manage background auto maintenance schedule (macOS launchd / Linux systemd --user)
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
@@ -258,13 +295,46 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum BenchAction {
+    /// Run zero-dependency head-to-head S3 loopback benchmark using built-in Rust S3 server
+    Compare {
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        #[arg(long, default_value_t = 500)]
+        small_count: usize,
+        #[arg(long, default_value_t = 32)]
+        small_kib: usize,
+        #[arg(long, default_value_t = 64)]
+        big_mib: usize,
+        /// Comma-separated tools or "auto" (swapdrive,swapdrive-mirror + any installed rclone,s5cmd,restic,rustic)
+        #[arg(long, default_value = "auto")]
+        tools: String,
+        /// Optional extra directory containing competitor binaries
+        #[arg(long)]
+        bins_dir: Option<PathBuf>,
+        /// Optional path to write a self-contained dark-theme interactive HTML chart
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentAction {
-    /// Print or --write AGENTS.md block and .agents/skills/<drive>-cold-storage/SKILL.md
-    Init {
+    /// Wire AGENTS.md, CLAUDE.md, Cursor rules, SKILL.md, Copilot instructions, and .gitignore (alias: init)
+    #[command(visible_alias = "init")]
+    Setup {
+        /// Harnesses to target (comma-separated: auto,agents,claude,cursor,copilot,skill,gitignore)
+        #[arg(long, default_value = "auto")]
+        harnesses: String,
         #[arg(long)]
         write: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// Print a copy-pasteable prompt to send to another AI agent thread to onboard or migrate a repo
+    Prompt {
+        #[arg(long, value_enum, default_value_t = onboard::PromptMode::Onboard)]
+        mode: onboard::PromptMode,
     },
 }
 
@@ -326,7 +396,18 @@ enum AuthAction {
 
 #[derive(Subcommand)]
 enum ScheduleAction {
-    Print,
+    /// Print launchd plist (macOS) or systemd user service/timer (Linux)
+    Print {
+        /// Format: auto, launchd, or systemd
+        #[arg(long, default_value = "auto")]
+        format: String,
+    },
+    /// Install and activate periodic `swapdrive auto --execute` background timer
+    Install,
+    /// Unload and remove periodic background timer
+    Uninstall,
+    /// Check whether the background maintenance timer is installed and active
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1051,26 +1132,143 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(if rep.missing.is_empty() { 0 } else { 1 })
         }
 
-        Cmd::Agent { action } => match action {
-            AgentAction::Init { write, force } => {
-                let (cfg, _, root) = load_cfg(&cli)?;
-                let docs = if *write {
-                    ops::write_agent_docs(&root, &cfg, *force)?
-                } else {
-                    let (snippet, skill) = ops::render_agent_docs(&cfg);
-                    ops::AgentDocs {
-                        drive: cfg.drive.name.clone(),
-                        agents_md_snippet: snippet,
-                        skill_md: skill,
-                        written_paths: Vec::new(),
+        Cmd::Onboard {
+            path,
+            name,
+            bucket,
+            preset,
+            write,
+            force,
+            register,
+            mirrors,
+            hot_cap,
+        } => {
+            let hc = hot_cap
+                .as_deref()
+                .map(ByteSize::from_str)
+                .transpose()?;
+            let rep = onboard::run_onboard(
+                path,
+                name.as_deref(),
+                bucket.as_deref(),
+                *preset,
+                *write,
+                *force,
+                *register,
+                mirrors,
+                hc,
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "onboard {} (preset={}, git={}, harnesses={})",
+                    rep.drive_name,
+                    rep.suggested_preset,
+                    rep.is_git_repo,
+                    if rep.detected_harnesses.is_empty() {
+                        "none".to_string()
+                    } else {
+                        rep.detected_harnesses.join(",")
                     }
-                };
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&docs)?);
-                } else if *write {
-                    println!("wrote agent docs: {}", docs.written_paths.join(", "));
+                );
+                println!(
+                    "  local={} private ({} logical)  est_offload={}  est_mirror={}  est_r2=${:.4}/mo ($0 egress)",
+                    ByteSize::format_binary(rep.total_private_bytes),
+                    ByteSize::format_binary(rep.total_logical_bytes),
+                    ByteSize::format_binary(rep.estimated_offload_bytes),
+                    ByteSize::format_binary(rep.estimated_mirror_bytes),
+                    rep.estimated_r2_monthly_usd
+                );
+                println!(
+                    "  suggested cap={} / low_water={}",
+                    ByteSize::format_binary(rep.suggested_hot_cap_bytes),
+                    ByteSize::format_binary(rep.suggested_low_water_bytes)
+                );
+                for f in rep.folders.iter().take(15) {
+                    println!(
+                        "  {:<8} {:>10}  {:>6} files  {} ({})",
+                        f.suggested_role,
+                        ByteSize::format_binary(f.private_bytes),
+                        f.files,
+                        f.path,
+                        f.reason
+                    );
+                }
+                if let Some(ref w) = rep.written_config {
+                    println!("wrote config: {w}");
                 } else {
-                    println!("{}\n---\n{}", docs.agents_md_snippet, docs.skill_md);
+                    println!("\nNext: review folders above, then run `swapdrive onboard --write --bucket <bucket> --register && swapdrive agent setup --write`");
+                }
+            }
+            Ok(0)
+        }
+
+        Cmd::Doctor { remote } => {
+            let (cfg, can, root) = load_cfg(&cli)?;
+            let rep = onboard::run_doctor(&root, &cfg, &can, *remote).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "doctor {} ({}): {} ok, {} warn, {} fail",
+                    rep.drive, rep.config_path, rep.ok_count, rep.warn_count, rep.fail_count
+                );
+                for c in &rep.checks {
+                    println!("  [{:<4}] {:<16} {}", c.status.to_ascii_uppercase(), c.name, c.detail);
+                    if let Some(ref fx) = c.fix {
+                        println!("         fix: {fx}");
+                    }
+                }
+            }
+            Ok(if rep.healthy { 0 } else { 1 })
+        }
+
+        Cmd::Agent { action } => match action {
+            AgentAction::Setup {
+                harnesses,
+                write,
+                force,
+            } => {
+                let (cfg, _, root) = load_cfg(&cli)?;
+                let hlist: Vec<String> = harnesses
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let rep = onboard::run_agent_setup(&root, &cfg, &hlist, *write, *force)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else if *write {
+                    println!(
+                        "agent setup {}: updated [{}]",
+                        rep.drive,
+                        rep.written_paths.join(", ")
+                    );
+                } else {
+                    println!(
+                        "agent setup DRY-RUN {} (detected=[{}], targets=[{}]):\n\n{}\n---\n{}",
+                        rep.drive,
+                        rep.detected_harnesses.join(", "),
+                        rep.targets.join(", "),
+                        rep.agents_md_snippet,
+                        rep.skill_md
+                    );
+                }
+                Ok(0)
+            }
+            AgentAction::Prompt { mode } => {
+                let prompt = onboard::render_thread_prompt(*mode);
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "mode": format!("{mode:?}").to_ascii_lowercase(),
+                            "prompt": prompt,
+                        }))?
+                    );
+                } else {
+                    println!("{prompt}");
                 }
                 Ok(0)
             }
@@ -1274,11 +1472,45 @@ async fn run(cli: Cli) -> Result<i32> {
         }
 
         Cmd::Bench {
+            action,
             suite,
             size,
             files,
             compare_python,
         } => {
+            if let Some(BenchAction::Compare {
+                rounds,
+                small_count,
+                small_kib,
+                big_mib,
+                tools,
+                bins_dir,
+                html,
+            }) = action
+            {
+                let tlist: Vec<String> = tools
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let rep = compare::run_compare(compare::CompareOptions {
+                    rounds: *rounds,
+                    small_count: *small_count,
+                    small_kib: *small_kib,
+                    big_mib: *big_mib,
+                    tools: tlist,
+                    bins_dir: bins_dir.clone(),
+                    html_out: html.clone(),
+                })
+                .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    compare::print_compare_table(&rep);
+                }
+                let total_errs: usize = rep.tools.values().map(|t| t.errors).sum();
+                return Ok(if total_errs == 0 { 0 } else { 1 });
+            }
             let sz = ByteSize::from_str(size)?.as_u64();
             let loaded = load_cfg(&cli).ok();
             let (cfg_ref, root_ref) = match &loaded {
@@ -1396,10 +1628,53 @@ async fn run(cli: Cli) -> Result<i32> {
         }
 
         Cmd::Schedule { action } => match action {
-            ScheduleAction::Print => {
+            ScheduleAction::Print { format } => {
                 let (cfg, can, _) = load_cfg(&cli)?;
                 let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("swapdrive"));
-                print!("{}", engine::render_launchd_plist(&cfg, &can, &bin));
+                let fmt = format.to_ascii_lowercase();
+                if fmt == "systemd" || (fmt == "auto" && cfg!(target_os = "linux")) {
+                    let (svc, tmr) = onboard::render_systemd_units(&cfg, &can, &bin);
+                    println!("# {}.service\n{}\n# {}.timer\n{}", cfg.schedule.launchd_label, svc, cfg.schedule.launchd_label, tmr);
+                } else {
+                    print!("{}", engine::render_launchd_plist(&cfg, &can, &bin));
+                }
+                Ok(0)
+            }
+            ScheduleAction::Install => {
+                let (cfg, can, _) = load_cfg(&cli)?;
+                let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("swapdrive"));
+                let st = onboard::schedule_install(&cfg, &can, &bin)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "schedule installed {} ({}): {} [loaded={}]",
+                        st.drive, st.platform, st.unit_path, st.loaded
+                    );
+                }
+                Ok(if st.loaded { 0 } else { 1 })
+            }
+            ScheduleAction::Uninstall => {
+                let (cfg, _, _) = load_cfg(&cli)?;
+                let st = onboard::schedule_uninstall(&cfg)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("schedule uninstalled {} ({})", st.drive, st.platform);
+                }
+                Ok(0)
+            }
+            ScheduleAction::Status => {
+                let (cfg, _, _) = load_cfg(&cli)?;
+                let st = onboard::schedule_status(&cfg);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "schedule {} ({}): installed={} loaded={} ({})",
+                        st.drive, st.platform, st.installed, st.loaded, st.detail
+                    );
+                }
                 Ok(0)
             }
         },
