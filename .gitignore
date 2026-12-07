@@ -1,0 +1,7 @@
+/target
+/bin
+.swapdrive/
+.cold/
+*.tmp
+.DS_Store
+__pycache__/
