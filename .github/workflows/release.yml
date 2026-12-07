@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build release binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify native binary
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          ./target/${{ matrix.target }}/release/swapdrive --version
+      - name: Package tarball and checksum
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          PKG="swapdrive-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/swapdrive" "dist/${PKG}/swapdrive"
+          cp LICENSE README.md "dist/${PKG}/"
+          chmod +x "dist/${PKG}/swapdrive"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swapdrive-${{ matrix.target }}
+          path: |
+            dist/swapdrive-*.tar.gz
+            dist/swapdrive-*.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Assemble checksums and installer
+        shell: bash
+        run: |
+          cat artifacts/*.sha256 | sort -k2 > artifacts/SHA256SUMS.txt
+          cp install.sh artifacts/install.sh
+          cat artifacts/SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              artifacts/*.tar.gz \
+              artifacts/SHA256SUMS.txt \
+              artifacts/install.sh \
+              --clobber
+          else
+            gh release create "$TAG" \
+              artifacts/*.tar.gz \
+              artifacts/SHA256SUMS.txt \
+              artifacts/install.sh \
+              --title "SwapDrive ${TAG}" \
+              --generate-notes
+          fi
+      - name: Update Homebrew tap (if HOMEBREW_TAP_TOKEN is configured)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic homebrew-tap PR/push."
+            exit 0
+          fi
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${TAG#v}"
+          sha_for() {
+            local h
+            h="$(awk -v f="swapdrive-${TAG}-${1}.tar.gz" '$2 == f || $2 == "*"f { print $1; exit }' artifacts/SHA256SUMS.txt)"
+            if [ -z "$h" ]; then
+              echo "error: missing SHA-256 for $1" >&2
+              exit 1
+            fi
+            printf '%s\n' "$h"
+          }
+          SHA_DARWIN_ARM64="$(sha_for aarch64-apple-darwin)"
+          SHA_DARWIN_X64="$(sha_for x86_64-apple-darwin)"
+          SHA_LINUX_X64="$(sha_for x86_64-unknown-linux-gnu)"
+          SHA_LINUX_ARM64="$(sha_for aarch64-unknown-linux-gnu)"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/basedanarki/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/swapdrive.rb <<EOF
+          class Swapdrive < Formula
+            desc "Fast native Rust hot/cold object storage, folder mirror backup, and agent-first swap CLI"
+            homepage "https://github.com/basedanarki/swapdrive"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/basedanarki/swapdrive/releases/download/${TAG}/swapdrive-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "https://github.com/basedanarki/swapdrive/releases/download/${TAG}/swapdrive-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/basedanarki/swapdrive/releases/download/${TAG}/swapdrive-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "https://github.com/basedanarki/swapdrive/releases/download/${TAG}/swapdrive-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "swapdrive"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/swapdrive --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/swapdrive.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "swapdrive ${VERSION}"
+            git push origin HEAD:main
+          fi

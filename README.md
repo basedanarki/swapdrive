@@ -15,7 +15,7 @@ Paste this prompt into Claude Code, Codex, Cursor, or any coding agent inside th
 ```text
 Set up SwapDrive (`swapdrive` CLI) for this repository and align with me on the storage policy before modifying heavy files:
 
-1. Check that `swapdrive --version` is available (if missing, install from https://github.com/basedanarki/swapdrive).
+1. Check that `swapdrive --version` is available. If missing, install it with `brew install basedanarki/tap/swapdrive` (macOS/Linux Homebrew) or `curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh | sh`.
 2. Run `swapdrive onboard --json` (read-only) to inspect top-level directories, APFS/reflink clone savings, git-tracked vs untracked heavy folders, and estimated R2/S3 storage cost.
 3. Show me a short table of the largest folders and ask me 3 concise questions before writing config:
    - Which folders should be `keep` (local only), `mirror` (backed up to R2/S3 and never evicted), or `offload` (evicted to `.offloaded` stubs when cold)?
@@ -31,14 +31,24 @@ You can also print this prompt from the CLI at any time with `swapdrive agent pr
 
 ### Option 2: Manual install and setup
 
-Install from source (Rust 1.80+):
+**Homebrew (macOS and Linux):**
 
 ```sh
-git clone https://github.com/basedanarki/swapdrive.git
-cd swapdrive
-cargo build --release
-mkdir -p ~/.local/bin
-cp target/release/swapdrive ~/.local/bin/swapdrive
+brew install basedanarki/tap/swapdrive
+```
+
+**Prebuilt binary installer (macOS and Linux, SHA-256 verified):**
+
+```sh
+curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh | sh
+```
+
+**Cargo (prebuilt via `cargo-binstall`, or build from source):**
+
+```sh
+cargo binstall --git https://github.com/basedanarki/swapdrive swapdrive
+# or build from source:
+cargo install --git https://github.com/basedanarki/swapdrive.git --locked
 ```
 
 Analyze your repo, write `swapdrive.toml`, sync agent instructions, and check readiness:

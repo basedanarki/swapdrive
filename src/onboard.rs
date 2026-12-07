@@ -694,14 +694,14 @@ pub fn render_thread_prompt(mode: PromptMode) -> String {
     match mode {
         PromptMode::Onboard => r#"Set up SwapDrive (`swapdrive` CLI) for this repository and align with me on the storage policy before modifying heavy files:
 
-1. Check that `swapdrive --version` is available (if missing, install from https://github.com/basedanarki/swapdrive).
+1. Check that `swapdrive --version` is available. If missing, install it with `brew install basedanarki/tap/swapdrive` (macOS/Linux Homebrew) or `curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh | sh`.
 2. Run `swapdrive onboard --json` (read-only) to inspect top-level directories, APFS/reflink clone savings, git-tracked vs untracked heavy folders, and estimated R2/S3 storage cost.
 3. Show me a short table of the largest folders and ask me 3 concise questions before writing config:
    - Which folders should be `keep` (local only), `mirror` (backed up to R2/S3 and never evicted), or `offload` (evicted to `.offloaded` stubs when cold)?
    - What `hot_cap_bytes` / `low_water_bytes` and bucket/auth config should we use?
    - Should we install the automatic background `swapdrive auto --execute` schedule (`swapdrive schedule install`)?
-4. Once I confirm, write `swapdrive.toml`, register the drive (`swapdrive drives add <name> swapdrive.toml`), and run `swapdrive agent setup --write` so our harnesses (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, `.agents/skills/`, `.gitignore`) stay in sync.
-5. Run `swapdrive doctor --remote --json` to verify config, credentials, `.gitignore`, free-disk floor, and harness docs.
+4. Once I confirm, write `swapdrive.toml`, register the drive (`swapdrive drives add <name> swapdrive.toml`), and run `swapdrive agent setup --write` so our agent instructions (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, `.agents/skills/`, `.gitignore`) stay in sync.
+5. Run `swapdrive doctor --remote --json` to verify config, credentials, `.gitignore`, free-disk floor, and agent files.
 6. Dry-run first (`swapdrive sync`, `swapdrive push <targets> --skip-keep --evict`), verify zero broken previews/tests, then execute and install the background schedule if approved.
 7. Never commit or print credentials, API keys, presigned URLs, or 32-hex Cloudflare account IDs."#
             .to_string(),
