@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="hexGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF4B0A" />
+      <stop offset="55%" stop-color="#FF6820" />
+      <stop offset="100%" stop-color="#FF8F45" />
+    </linearGradient>
+  </defs>
+  <!-- Vertical-pointed hexagon -->
+  <polygon
+    points="64,6 114.23,35 114.23,93 64,122 13.77,93 13.77,35"
+    fill="url(#hexGrad)"
+    stroke="rgba(255,255,255,0.22)"
+    stroke-width="2.5"
+    stroke-linejoin="round"
+  />
+  <!-- White vertical up/down swap arrows -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left arrow: UP (offload to cloud) -->
+    <line x1="51.2" y1="86" x2="51.2" y2="42" />
+    <polyline points="39.6,53.6 51.2,42 62.8,53.6" />
+    <!-- Right arrow: DOWN (pull to SSD) -->
+    <line x1="76.8" y1="42" x2="76.8" y2="86" />
+    <polyline points="65.2,74.4 76.8,86 88.4,74.4" />
+  </g>
+</svg>

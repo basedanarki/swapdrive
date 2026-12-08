@@ -1,10 +1,26 @@
-# SwapDrive
+<p align="center">
+  <img src="./docs/icon.svg" width="80" height="80" alt="SwapDrive icon" />
+</p>
 
-Fast native Rust hot/cold object storage, folder mirror backup, and agent-first swap CLI for Cloudflare R2, S3, APFS, and Linux reflinks.
+<h1 align="center">SwapDrive</h1>
 
-SwapDrive keeps code, active deliverables, and mirrored folders hot on your local SSD while swapping heavy scratch, renders, datasets, and historical archives to tiny `.offloaded` JSON stubs in private S3/R2 storage. Single-file restores from packed archives use one HTTP `206 Range` request, duplicate files share extents via APFS `clonefile(2)` / Linux `FICLONE`, and every command speaks clean `--json` for AI coding agents without MCP schema bloat.
+<p align="center">Free up your SSD. Keep every file.</p>
 
-![SwapDrive head-to-head S3 benchmark](docs/benchmark.png)
+<p align="center">
+  <a href="#quick-start"><strong>Quick Start</strong></a> ·
+  <a href="https://crates.io/crates/swapdrive">crates.io</a> ·
+  <a href="https://github.com/basedanarki/swapdrive/releases">Releases</a> ·
+  <a href="./STANDARDS.md">Safety Spec</a> ·
+  <a href="https://x.com/basedanarki">Follow me on X</a>
+</p>
+
+<p align="center">
+  <img src="./docs/benchmark.png" width="100%" alt="SwapDrive vs rclone benchmark showing up to 13.2x faster uploads, 1,000x fewer R2/S3 objects, and 4x less restored SSD space" />
+</p>
+
+SwapDrive is a native Rust CLI that keeps active files hot on your SSD and swaps cold folders (datasets, renders, scratch, archives) out to your own Cloudflare R2 or S3 bucket as tiny `.offloaded` JSON stubs.
+
+Agents can read stubs safely without triggering surprise 40 GB downloads, pull a single file out of a packed archive in 1 HTTP Range request, and restore cloned trees using 4x less disk via APFS `clonefile(2)` / Linux `FICLONE`.
 
 ## Quick Start
 
@@ -31,25 +47,12 @@ You can also print this prompt from the CLI at any time with `swapdrive agent pr
 
 ### Option 2: Manual install and setup
 
-**Homebrew (macOS and Linux):**
-
-```sh
-brew install basedanarki/tap/swapdrive
-```
-
-**Prebuilt binary installer (macOS and Linux, SHA-256 verified):**
-
-```sh
-curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh | sh
-```
-
-**Cargo (`crates.io` or prebuilt via `cargo-binstall`):**
-
-```sh
-cargo binstall swapdrive
-# or build from crates.io:
-cargo install swapdrive --locked
-```
+| Method | Command |
+| --- | --- |
+| Homebrew (macOS / Linux) | `brew install basedanarki/tap/swapdrive` |
+| Prebuilt binary (SHA-256 verified) | `curl -fsSL https://github.com/basedanarki/swapdrive/releases/latest/download/install.sh \| sh` |
+| Cargo prebuilt (`cargo-binstall`) | `cargo binstall swapdrive` |
+| Cargo from `crates.io` | `cargo install swapdrive --locked` |
 
 Analyze your repo, write `swapdrive.toml`, sync agent instructions, and check readiness:
 
@@ -154,6 +157,10 @@ Every subcommand supports global `--json` and inline config overrides (`--set tr
 | `2` | `refused` | Policy refusal, active lock, or `.swapdrive/STOP` kill switch set |
 | `3` | `auth` | Missing or invalid credentials |
 | `4` | `disk_floor` | Restore would breach `budget.min_host_free_bytes` |
+
+## "Wait, what are you selling me?"
+
+Nothing. SwapDrive is MIT licensed, runs locally as a single ~5 MB Rust binary, and talks directly to your own Cloudflare R2 or S3-compatible bucket (Backblaze B2, Tigris, MinIO, AWS S3). No account, no telemetry, no hosted proxy.
 
 ## Safety Contract
 
