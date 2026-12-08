@@ -10,7 +10,7 @@ SwapDrive keeps code, active deliverables, and mirrored folders hot on your loca
 
 ### Option 1: Let your agent onboard a repo
 
-Paste this prompt into Claude Code, Codex, Cursor, or any coding agent inside the repository you want to manage:
+Paste this prompt into T3 Code, Antigravity, Claude Code, Codex, Cursor, or any coding agent inside the repository you want to manage:
 
 ```text
 Set up SwapDrive (`swapdrive` CLI) for this repository and align with me on the storage policy before modifying heavy files:
