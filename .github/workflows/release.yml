@@ -201,5 +201,5 @@ jobs:
           git add Formula/swapdrive.rb
           if ! git diff --cached --quiet; then
             git commit -m "swapdrive ${VERSION}"
-            git push origin HEAD:main
+            git push origin HEAD:master
           fi
