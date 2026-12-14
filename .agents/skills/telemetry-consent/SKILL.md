@@ -9,7 +9,7 @@ Checks the consent, disclosure, and anti-spam invariants of SwapDrive's daily an
 
 ## Coverage record
 
-- **Sync commit:** `113591123cf8cb23166ce8d38c6d1f98a66a0967`
+- **Sync commit:** `57eca09f13df3c273e71ab4d5f424bb7638bb1f7`
 - **Model files:**
   - `.agents/skills/telemetry-consent/spec/TelemetryConsent.tla`
   - `.agents/skills/telemetry-consent/spec/TelemetryConsent.cfg`
@@ -22,7 +22,7 @@ Checks the consent, disclosure, and anti-spam invariants of SwapDrive's daily an
 Check whether covered code changed before merging:
 
 ```sh
-git diff --name-only 113591123cf8cb23166ce8d38c6d1f98a66a0967 -- src/telemetry.rs src/main.rs
+git diff --name-only 57eca09f13df3c273e71ab4d5f424bb7638bb1f7 -- src/telemetry.rs src/main.rs
 ```
 
 ## Properties checked
