@@ -1,7 +1,9 @@
 use crate::apfs::{
     accounted_bytes, ctime_secs, is_mount_point_fast, list_mount_points_nowait, mtime_ns,
 };
-use crate::config::SwapConfig;
+#[cfg(target_os = "macos")]
+use crate::apfs::{accounted_bytes_from_raw, read_dir_bulk_apfs, BulkObjKind};
+use crate::config::{ApfsAccounting, SwapConfig};
 use crate::stub::OffloadStub;
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -83,22 +85,25 @@ pub struct ScanReport {
 }
 
 struct SharedCtx {
-    root: PathBuf,
-    scan_root: PathBuf,
+    scan_base_prefix: String,
     root_dev: u64,
     stub_suffix: String,
     same_fs: bool,
     prune_mounts: bool,
     mounted_paths: HashSet<PathBuf>,
-    accounting: crate::config::ApfsAccounting,
+    excluded_parent_dirs: HashSet<PathBuf>,
+    always_check_exclusions: bool,
+    accounting: ApfsAccounting,
     tiny_fallback: u64,
     dir_names_out: HashSet<String>,
     abs_paths_out: Vec<PathBuf>,
     rel_paths_out: Vec<String>,
     glob_out: GlobSet,
+    has_glob_out: bool,
     include_exts: Vec<String>,
     skip_dotfiles: bool,
-    browser_markers: Vec<String>,
+    browser_leaf_markers: HashSet<String>,
+    browser_nested_markers: Vec<(String, String)>,
     secret_re: Regex,
     volatile_re: Regex,
     collect_files: bool,
@@ -154,13 +159,7 @@ impl SharedCtx {
     }
 
     fn bucket_key(&self, rel: &str) -> String {
-        let base_prefix = self
-            .scan_root
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(|p| p.to_str())
-            .unwrap_or("")
-            .trim_matches('/');
+        let base_prefix = self.scan_base_prefix.as_str();
         let inner = if base_prefix.is_empty() {
             rel
         } else {
@@ -181,6 +180,37 @@ impl SharedCtx {
             2
         };
         let joined = parts[..depth].join("/");
+        if base_prefix.is_empty() {
+            joined
+        } else {
+            format!("{base_prefix}/{joined}")
+        }
+    }
+
+    fn bucket_key_for_dir(&self, dir_rel: &str) -> String {
+        let base_prefix = self.scan_base_prefix.as_str();
+        let dir_clean = dir_rel.trim_matches('/');
+        if dir_clean == base_prefix || dir_clean.is_empty() {
+            return if base_prefix.is_empty() {
+                ".".to_string()
+            } else {
+                base_prefix.to_string()
+            };
+        }
+        let inner_dir = if base_prefix.is_empty() {
+            dir_clean
+        } else {
+            dir_clean
+                .strip_prefix(base_prefix)
+                .and_then(|s| s.strip_prefix('/'))
+                .unwrap_or(dir_clean)
+        };
+        let mut it = inner_dir.split('/');
+        let first = it.next().unwrap_or("");
+        let joined = match it.next() {
+            Some(second) if !second.is_empty() => format!("{first}/{second}"),
+            _ => first.to_string(),
+        };
         if base_prefix.is_empty() {
             joined
         } else {
@@ -254,20 +284,62 @@ pub fn scan_drive_targets(
     mounted_paths.remove(&scan_root);
     mounted_paths.remove(root);
 
+    let mut excluded_parent_dirs: HashSet<PathBuf> = HashSet::new();
+    for p in &abs_paths_out {
+        if let Some(parent) = p.parent() {
+            excluded_parent_dirs.insert(parent.to_path_buf());
+        }
+    }
+    if cfg.scan.prune_mount_points {
+        for p in &mounted_paths {
+            if let Some(parent) = p.parent() {
+                excluded_parent_dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut browser_leaf_markers: HashSet<String> = HashSet::new();
+    let mut browser_nested_markers: Vec<(String, String)> = Vec::new();
+    for m in &cfg.scan.browser_profile_markers {
+        let clean = m.trim_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some((first, _)) = clean.split_once('/') {
+            browser_nested_markers.push((first.to_string(), clean.to_string()));
+        } else {
+            browser_leaf_markers.insert(clean.to_string());
+        }
+    }
+
+    let scan_base_prefix = scan_root
+        .strip_prefix(root)
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .trim_matches('/')
+        .replace('\\', "/");
+    let has_glob_out = !cfg.scan.exclude_globs.is_empty();
+    let always_check_exclusions = abs_paths_out
+        .iter()
+        .any(|p| scan_root == *p || scan_root.starts_with(p));
+
     let ctx = SharedCtx {
-        root: root.to_path_buf(),
-        scan_root: scan_root.clone(),
+        scan_base_prefix: scan_base_prefix.clone(),
         root_dev,
         stub_suffix: cfg.drive.stub_suffix.clone(),
         same_fs: cfg.scan.same_filesystem_only,
         prune_mounts: cfg.scan.prune_mount_points,
         mounted_paths,
+        excluded_parent_dirs,
+        always_check_exclusions,
         accounting: cfg.scan.apfs_accounting,
         tiny_fallback: cfg.scan.tiny_file_delayed_alloc_bytes.as_u64(),
         dir_names_out: cfg.scan.exclude_dir_names.iter().cloned().collect(),
         abs_paths_out,
         rel_paths_out,
         glob_out: build_globset(&cfg.scan.exclude_globs)?,
+        has_glob_out,
         include_exts: cfg
             .scan
             .include_extensions
@@ -279,7 +351,8 @@ pub fn scan_drive_targets(
             .filter(|e| e.len() > 1)
             .collect(),
         skip_dotfiles: cfg.scan.skip_dotfiles,
-        browser_markers: cfg.scan.browser_profile_markers.clone(),
+        browser_leaf_markers,
+        browser_nested_markers,
         secret_re: Regex::new(&cfg.scan.secret_name_regex)?,
         volatile_re: Regex::new(&cfg.scan.volatile_name_regex)?,
         collect_files,
@@ -312,7 +385,7 @@ pub fn scan_drive_targets(
         .build()?;
     let full_scan = norm_targets.is_empty() || norm_targets.iter().any(|t| t == ".");
     if full_scan {
-        pool.install(|| walk_dir_par(&ctx, &scan_root));
+        pool.install(|| walk_dir_par(&ctx, &scan_root, &scan_base_prefix, true));
     } else {
         // Deduplicate overlapping targets so files are never scanned twice.
         let mut sorted: Vec<String> = norm_targets.to_vec();
@@ -366,7 +439,7 @@ pub fn scan_drive_targets(
                     return;
                 }
                 if md.is_dir() {
-                    walk_dir_par(&ctx, &abs);
+                    walk_dir_par(&ctx, &abs, rel_t, true);
                 } else if md.is_file() {
                     record_single_file(&ctx, abs, rel_t.clone(), md);
                 }
@@ -557,47 +630,372 @@ fn record_single_file(ctx: &SharedCtx, path: PathBuf, rel: String, md: fs::Metad
     }
 }
 
-fn walk_dir_par(ctx: &SharedCtx, dir: &Path) {
+fn join_rel(dir_rel: &str, name: &str) -> String {
+    if dir_rel.is_empty() {
+        name.to_string()
+    } else {
+        let mut s = String::with_capacity(dir_rel.len() + 1 + name.len());
+        s.push_str(dir_rel);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+}
+
+#[derive(Default)]
+struct DirTallies {
+    files: u64,
+    private: u64,
+    physical: u64,
+    logical: u64,
+    clones: u64,
+}
+
+fn commit_dir_results(
+    ctx: &SharedCtx,
+    dir_rel: &str,
+    t: DirTallies,
+    local_files: Vec<ScannedFile>,
+    local_stubs: Vec<ScannedStub>,
+) {
+    if t.files > 0 {
+        ctx.total_files.fetch_add(t.files, Ordering::Relaxed);
+        ctx.total_private.fetch_add(t.private, Ordering::Relaxed);
+        ctx.total_physical.fetch_add(t.physical, Ordering::Relaxed);
+        ctx.total_logical.fetch_add(t.logical, Ordering::Relaxed);
+        ctx.clone_shared_files.fetch_add(t.clones, Ordering::Relaxed);
+        let bkey = ctx.bucket_key_for_dir(dir_rel);
+        let mut g = ctx.dir_buckets.lock().unwrap();
+        let e = g.entry(bkey).or_insert((0, 0, 0, 0));
+        e.0 += t.files;
+        e.1 = e.1.saturating_add(t.private);
+        e.2 = e.2.saturating_add(t.physical);
+        e.3 = e.3.saturating_add(t.logical);
+    }
+    if !local_files.is_empty() {
+        ctx.files.lock().unwrap().extend(local_files);
+    }
+    if !local_stubs.is_empty() {
+        ctx.stubs.lock().unwrap().extend(local_stubs);
+    }
+}
+
+fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let want_private = matches!(
+            ctx.accounting,
+            ApfsAccounting::Auto | ApfsAccounting::PrivateSize
+        );
+        if let Some(bulk_res) = read_dir_bulk_apfs(
+            dir,
+            want_private,
+            ctx.collect_files,
+            ctx.tiny_fallback,
+        ) {
+            let Ok(entries) = bulk_res else {
+                ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+
+            if !is_root
+                && (!ctx.browser_leaf_markers.is_empty()
+                    || !ctx.browser_nested_markers.is_empty())
+            {
+                let mut is_browser = false;
+                for e in &entries {
+                    if let Some(name) = e.name.to_str() {
+                        if ctx.browser_leaf_markers.contains(name) {
+                            is_browser = true;
+                            break;
+                        }
+                        if !ctx.browser_nested_markers.is_empty()
+                            && e.kind == BulkObjKind::Dir
+                        {
+                            for (first, full) in &ctx.browser_nested_markers {
+                                if name == first && fs::symlink_metadata(dir.join(full)).is_ok() {
+                                    is_browser = true;
+                                    break;
+                                }
+                            }
+                            if is_browser {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if is_browser {
+                    ctx.c_browser.fetch_add(1, Ordering::Relaxed);
+                    ctx.note_example(dir_rel);
+                    return;
+                }
+            }
+
+            let check_exclusions =
+                ctx.always_check_exclusions || ctx.excluded_parent_dirs.contains(dir);
+            let check_globs = ctx.has_glob_out;
+
+            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+            let mut local_files: Vec<ScannedFile> = Vec::new();
+            let mut local_stubs: Vec<ScannedStub> = Vec::new();
+            let mut tallies = DirTallies::default();
+
+            for entry in entries {
+                if entry.has_error {
+                    ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                // Zero-allocation, zero-syscall fast path for symlinks outside excluded parents.
+                if entry.kind == BulkObjKind::Lnk && !check_exclusions && !check_globs {
+                    ctx.c_symlink.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                let name_cow = entry.name.to_string_lossy();
+                let name = name_cow.as_ref();
+
+                if check_exclusions {
+                    let path = dir.join(&entry.name);
+                    let rel = join_rel(dir_rel, name);
+                    if ctx.prune_mounts && ctx.mounted_paths.contains(&path) {
+                        ctx.c_mount.fetch_add(1, Ordering::Relaxed);
+                        ctx.note_example(&rel);
+                        continue;
+                    }
+                    if ctx.is_excluded_path(&path, &rel) {
+                        ctx.c_path.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if check_globs && ctx.glob_out.is_match(&rel) {
+                        ctx.c_glob.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                } else if check_globs {
+                    let rel = join_rel(dir_rel, name);
+                    if ctx.glob_out.is_match(&rel) {
+                        ctx.c_glob.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+
+                match entry.kind {
+                    BulkObjKind::Lnk => {
+                        ctx.c_symlink.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    BulkObjKind::Dir => {
+                        if ctx.skip_dotfiles && name.starts_with('.') {
+                            ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if ctx.dir_names_out.contains(name) {
+                            ctx.c_dir_name.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if (ctx.same_fs && entry.dev != ctx.root_dev)
+                            || (ctx.prune_mounts && entry.is_mount_point)
+                        {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_mount.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
+                        if ctx.secret_re.is_match(name) {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
+                        let path = dir.join(&entry.name);
+                        if ctx.prune_mounts && ctx.mounted_paths.contains(&path) {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_mount.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
+                        subdirs.push((path, join_rel(dir_rel, name)));
+                    }
+                    BulkObjKind::Reg => {
+                        if ctx.same_fs && entry.dev != ctx.root_dev {
+                            ctx.c_mount.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if name.ends_with(&ctx.stub_suffix) {
+                            let path = dir.join(&entry.name);
+                            let rel = join_rel(dir_rel, name);
+                            if let Some(target_rel) =
+                                rel.strip_suffix(&ctx.stub_suffix).map(str::to_string)
+                            {
+                                let parsed = if ctx.parse_stubs {
+                                    OffloadStub::read_regular_known_size(&path, entry.logical_bytes)
+                                } else {
+                                    None
+                                };
+                                local_stubs.push(ScannedStub {
+                                    rel_path: rel,
+                                    target_rel,
+                                    stub: parsed,
+                                });
+                                continue;
+                            }
+                        }
+                        if ctx.skip_dotfiles && name.starts_with('.') {
+                            ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if !ctx.include_exts.is_empty() {
+                            let low = name.to_ascii_lowercase();
+                            if !ctx.include_exts.iter().any(|ext| low.ends_with(ext)) {
+                                ctx.c_ext.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        if ctx.secret_re.is_match(name) {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
+                        if ctx.volatile_re.is_match(name) {
+                            ctx.c_volatile.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        let (priv_b, phys_b, log_b) = accounted_bytes_from_raw(
+                            ctx.accounting,
+                            entry.logical_bytes,
+                            entry.alloc_bytes,
+                            entry.private_bytes,
+                            ctx.tiny_fallback,
+                        );
+                        tallies.files += 1;
+                        tallies.private = tallies.private.saturating_add(priv_b);
+                        tallies.physical = tallies.physical.saturating_add(phys_b);
+                        tallies.logical = tallies.logical.saturating_add(log_b);
+                        if priv_b == 0 && log_b > 0 {
+                            tallies.clones += 1;
+                        }
+                        if ctx.collect_files {
+                            let rel = join_rel(dir_rel, name);
+                            local_files.push(ScannedFile {
+                                rel_path: rel,
+                                abs_path: dir.join(&entry.name),
+                                private_bytes: priv_b,
+                                logical_bytes: log_b,
+                                mtime_ns: entry.mtime_ns,
+                                mtime_secs: entry.mtime_secs,
+                                ctime_secs: entry.ctime_secs,
+                                ino: entry.ino,
+                                dev: entry.dev,
+                                nlink: entry.nlink,
+                                mode: entry.mode,
+                            });
+                        }
+                    }
+                    BulkObjKind::Other => {}
+                }
+            }
+
+            commit_dir_results(ctx, dir_rel, tallies, local_files, local_stubs);
+
+            if subdirs.len() == 1 {
+                walk_dir_par(ctx, &subdirs[0].0, &subdirs[0].1, false);
+            } else if !subdirs.is_empty() {
+                subdirs
+                    .par_iter()
+                    .for_each(|(sub, sub_rel)| walk_dir_par(ctx, sub, sub_rel, false));
+            }
+            return;
+        }
+    }
+
+    walk_dir_fallback(ctx, dir, dir_rel, is_root);
+}
+
+fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
     let Ok(rd) = fs::read_dir(dir) else {
         ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
         return;
     };
 
-    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut raw_entries: Vec<fs::DirEntry> = Vec::new();
+    for entry in rd {
+        match entry {
+            Ok(e) => raw_entries.push(e),
+            Err(_) => {
+                ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    if !is_root
+        && (!ctx.browser_leaf_markers.is_empty() || !ctx.browser_nested_markers.is_empty())
+    {
+        let mut is_browser = false;
+        for e in &raw_entries {
+            let name_os = e.file_name();
+            if let Some(name) = name_os.to_str() {
+                if ctx.browser_leaf_markers.contains(name) {
+                    is_browser = true;
+                    break;
+                }
+                if !ctx.browser_nested_markers.is_empty() {
+                    for (first, full) in &ctx.browser_nested_markers {
+                        if name == first && fs::symlink_metadata(dir.join(full)).is_ok() {
+                            is_browser = true;
+                            break;
+                        }
+                    }
+                    if is_browser {
+                        break;
+                    }
+                }
+            }
+        }
+        if is_browser {
+            ctx.c_browser.fetch_add(1, Ordering::Relaxed);
+            ctx.note_example(dir_rel);
+            return;
+        }
+    }
+
+    let check_exclusions = ctx.always_check_exclusions || ctx.excluded_parent_dirs.contains(dir);
+    let check_globs = ctx.has_glob_out;
+
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     let mut local_files: Vec<ScannedFile> = Vec::new();
     let mut local_stubs: Vec<ScannedStub> = Vec::new();
-    let mut local_buckets: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
-    let mut lf = 0u64;
-    let mut lpr = 0u64;
-    let mut lph = 0u64;
-    let mut llo = 0u64;
-    let mut lclones = 0u64;
+    let mut tallies = DirTallies::default();
 
-    for entry in rd {
-        let Ok(entry) = entry else {
-            ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
+    for entry in raw_entries {
+        if !check_exclusions && !check_globs {
+            if let Ok(dft) = entry.file_type() {
+                if dft.is_symlink() {
+                    ctx.c_symlink.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
         let path = entry.path();
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
-        let rel = match path.strip_prefix(&ctx.root) {
-            Ok(p) => p.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
+        let rel = join_rel(dir_rel, &name);
 
         // Pre-lstat lexical pruning: NEVER call lstat()/statfs() on mounted paths or excluded paths
         // (avoids blocking NFSv3 RPC GETATTR probes on busy/hung loopback rclone mounts).
-        if ctx.prune_mounts && ctx.mounted_paths.contains(&path) {
-            ctx.c_mount.fetch_add(1, Ordering::Relaxed);
-            ctx.note_example(&rel);
-            continue;
+        if check_exclusions {
+            if ctx.prune_mounts && ctx.mounted_paths.contains(&path) {
+                ctx.c_mount.fetch_add(1, Ordering::Relaxed);
+                ctx.note_example(&rel);
+                continue;
+            }
+            if ctx.is_excluded_path(&path, &rel) {
+                ctx.c_path.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
         }
-        if ctx.is_excluded_path(&path, &rel) {
-            ctx.c_path.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        if ctx.glob_out.is_match(&rel) {
+        if check_globs && ctx.glob_out.is_match(&rel) {
             ctx.c_glob.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -633,16 +1031,7 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path) {
                 ctx.note_example(&rel);
                 continue;
             }
-            if ctx
-                .browser_markers
-                .iter()
-                .any(|m| fs::symlink_metadata(path.join(m)).is_ok())
-            {
-                ctx.c_browser.fetch_add(1, Ordering::Relaxed);
-                ctx.note_example(&rel);
-                continue;
-            }
-            subdirs.push(path);
+            subdirs.push((path, rel));
             continue;
         }
 
@@ -691,20 +1080,13 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path) {
 
         let (priv_b, phys_b, log_b) =
             accounted_bytes(ctx.accounting, &path, &md, ctx.tiny_fallback);
-        lf += 1;
-        lpr = lpr.saturating_add(priv_b);
-        lph = lph.saturating_add(phys_b);
-        llo = llo.saturating_add(log_b);
+        tallies.files += 1;
+        tallies.private = tallies.private.saturating_add(priv_b);
+        tallies.physical = tallies.physical.saturating_add(phys_b);
+        tallies.logical = tallies.logical.saturating_add(log_b);
         if priv_b == 0 && log_b > 0 {
-            lclones += 1;
+            tallies.clones += 1;
         }
-
-        let bkey = ctx.bucket_key(&rel);
-        let entry_b = local_buckets.entry(bkey).or_insert((0, 0, 0, 0));
-        entry_b.0 += 1;
-        entry_b.1 = entry_b.1.saturating_add(priv_b);
-        entry_b.2 = entry_b.2.saturating_add(phys_b);
-        entry_b.3 = entry_b.3.saturating_add(log_b);
 
         if ctx.collect_files {
             local_files.push(ScannedFile {
@@ -723,32 +1105,14 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path) {
         }
     }
 
-    if lf > 0 {
-        ctx.total_files.fetch_add(lf, Ordering::Relaxed);
-        ctx.total_private.fetch_add(lpr, Ordering::Relaxed);
-        ctx.total_physical.fetch_add(lph, Ordering::Relaxed);
-        ctx.total_logical.fetch_add(llo, Ordering::Relaxed);
-        ctx.clone_shared_files.fetch_add(lclones, Ordering::Relaxed);
-        let mut g = ctx.dir_buckets.lock().unwrap();
-        for (k, (f, pr, ph, lo)) in local_buckets {
-            let e = g.entry(k).or_insert((0, 0, 0, 0));
-            e.0 += f;
-            e.1 = e.1.saturating_add(pr);
-            e.2 = e.2.saturating_add(ph);
-            e.3 = e.3.saturating_add(lo);
-        }
-    }
-    if !local_files.is_empty() {
-        ctx.files.lock().unwrap().extend(local_files);
-    }
-    if !local_stubs.is_empty() {
-        ctx.stubs.lock().unwrap().extend(local_stubs);
-    }
+    commit_dir_results(ctx, dir_rel, tallies, local_files, local_stubs);
 
     if subdirs.len() == 1 {
-        walk_dir_par(ctx, &subdirs[0]);
+        walk_dir_par(ctx, &subdirs[0].0, &subdirs[0].1, false);
     } else if !subdirs.is_empty() {
-        subdirs.par_iter().for_each(|sub| walk_dir_par(ctx, sub));
+        subdirs
+            .par_iter()
+            .for_each(|(sub, sub_rel)| walk_dir_par(ctx, sub, sub_rel, false));
     }
 }
 

@@ -59,6 +59,7 @@ pub struct OnboardReport {
     pub suggested_exclude_paths: Vec<String>,
     pub folders: Vec<FolderRecommendation>,
     pub questions: Vec<HumanQuestion>,
+    pub telemetry_disclosure: String,
     pub written_config: Option<String>,
 }
 
@@ -229,6 +230,28 @@ fn scan_subtree_stats(dir: &Path) -> (u64, u64, u64, u64) {
     (files, priv_b, log_b, heavy)
 }
 
+/// Apply CLI `--gdrive-profile` (accepting either a profile slug or Google account email)
+/// to a newly generated `SwapConfig`, auto-selecting the sole logged-in Google account when none was specified.
+pub fn apply_gdrive_profile_selection(
+    cfg: &mut SwapConfig,
+    gdrive_profile: Option<&str>,
+) -> Result<()> {
+    if cfg.backend.kind != crate::config::BackendKind::Gdrive {
+        return Ok(());
+    }
+    if let Some(raw_primary) = gdrive_profile {
+        let clean = crate::gdrive::resolve_profile_name(raw_primary)?;
+        cfg.backend.gdrive_profile = Some(clean);
+    } else {
+        // Smart zero-friction default: if exactly 1 Google profile is logged in, select it automatically.
+        let avail = crate::gdrive::list_gdrive_profiles();
+        if avail.len() == 1 {
+            cfg.backend.gdrive_profile = Some(avail[0].profile.clone());
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_onboard(
     root: &Path,
@@ -240,6 +263,7 @@ pub fn run_onboard(
     register: bool,
     extra_mirrors: &[String],
     hot_cap_override: Option<ByteSize>,
+    gdrive_profile: Option<&str>,
 ) -> Result<OnboardReport> {
     let root_can = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let slug = name_override
@@ -435,6 +459,7 @@ pub fn run_onboard(
             .map(String::from)
             .unwrap_or_else(|| format!("swapdrive-{slug}"));
         let mut cfg = SwapConfig::from_preset(preset, &slug, &bucket);
+        apply_gdrive_profile_selection(&mut cfg, gdrive_profile)?;
         cfg.budget.hot_cap_bytes = ByteSize(suggested_cap);
         cfg.budget.low_water_bytes = ByteSize(suggested_low);
         cfg.budget.mirror_paths = sug_mirror.clone();
@@ -462,6 +487,7 @@ pub fn run_onboard(
         written_config = Some(out_path.display().to_string());
     }
 
+    crate::telemetry::mark_notice_disclosed();
     Ok(OnboardReport {
         root: root_can.display().to_string(),
         drive_name: slug,
@@ -481,6 +507,7 @@ pub fn run_onboard(
         suggested_exclude_paths: sug_exclude,
         folders,
         questions,
+        telemetry_disclosure: crate::telemetry::NOTICE_LINE.to_string(),
         written_config,
     })
 }
@@ -918,33 +945,82 @@ pub async fn run_doctor(
     }
 
     // 9. Auth availability
-    let ro = check_auth("ro", &cfg.auth.ro, cfg.backend.endpoint.as_deref());
-    let rw = check_auth("rw", &cfg.auth.rw, cfg.backend.endpoint.as_deref());
-    if ro.available && rw.available {
-        push(
-            "auth",
-            "ok",
-            format!("ro={} rw={}", ro.configured_source, rw.configured_source),
-            None,
-        );
-    } else if ro.available {
-        push(
-            "auth",
-            "warn",
-            format!(
-                "ro={} ok; rw unavailable ({})",
-                ro.configured_source,
-                rw.note.unwrap_or_default()
-            ),
-            Some("swapdrive auth status".into()),
-        );
+    if cfg.backend.kind == crate::config::BackendKind::Gdrive {
+        let profiles = cfg.all_gdrive_profiles();
+        let mut ok_parts = Vec::new();
+        let mut missing = Vec::new();
+        for prof in &profiles {
+            match crate::gdrive::load_gdrive_token(prof) {
+                Ok(tok) => {
+                    let free_str = match (tok.quota_limit_bytes, tok.quota_usage_bytes) {
+                        (Some(lim), Some(used)) => {
+                            format!(", {} free", ByteSize::format_binary(lim.saturating_sub(used)))
+                        }
+                        _ => String::new(),
+                    };
+                    ok_parts.push(format!(
+                        "{} ({}{})",
+                        tok.profile,
+                        tok.account_email.as_deref().unwrap_or("account"),
+                        free_str
+                    ));
+                }
+                Err(e) => missing.push((prof.clone(), e.to_string())),
+            }
+        }
+        if missing.is_empty() {
+            push(
+                "auth",
+                "ok",
+                format!(
+                    "gdrive {} profile(s) ready: {}",
+                    ok_parts.len(),
+                    ok_parts.join("; ")
+                ),
+                None,
+            );
+        } else {
+            let (first_prof, first_err) = &missing[0];
+            push(
+                "auth",
+                "fail",
+                format!(
+                    "{}/{} gdrive profile(s) missing ({first_prof}: {first_err})",
+                    missing.len(),
+                    profiles.len()
+                ),
+                Some(format!("swapdrive auth login gdrive --profile {first_prof}")),
+            );
+        }
     } else {
-        push(
-            "auth",
-            "fail",
-            format!("ro auth unavailable ({})", ro.note.unwrap_or_default()),
-            Some("swapdrive auth status".into()),
-        );
+        let ro = check_auth("ro", &cfg.auth.ro, cfg.backend.endpoint.as_deref());
+        let rw = check_auth("rw", &cfg.auth.rw, cfg.backend.endpoint.as_deref());
+        if ro.available && rw.available {
+            push(
+                "auth",
+                "ok",
+                format!("ro={} rw={}", ro.configured_source, rw.configured_source),
+                None,
+            );
+        } else if ro.available {
+            push(
+                "auth",
+                "warn",
+                format!(
+                    "ro={} ok; rw unavailable ({})",
+                    ro.configured_source,
+                    rw.note.unwrap_or_default()
+                ),
+                Some("swapdrive auth status".into()),
+            );
+        } else {
+            push(
+                "auth",
+                "fail",
+                format!("ro auth unavailable ({})", ro.note.unwrap_or_default()),
+                Some("swapdrive auth status".into()),
+            );
+        }
     }
 
     // 10. Background schedule status

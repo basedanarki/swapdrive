@@ -29,6 +29,10 @@ impl ByteSize {
         Self(n * 1024 * 1024 * 1024)
     }
 
+    pub const fn tib(n: u64) -> Self {
+        Self(n * 1024 * 1024 * 1024 * 1024)
+    }
+
     pub const fn gb(n: u64) -> Self {
         Self(n * 1_000_000_000)
     }

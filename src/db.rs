@@ -37,6 +37,10 @@ pub struct RemoteRecord {
     pub pack_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     pub verified_at: String,
     pub verify_mode: String,
 }
@@ -68,13 +72,71 @@ pub struct MirrorRecord {
     pub pack_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     pub synced_at: String,
 }
 
 pub struct StateDb {
     conn: Connection,
     has_pack_cols: bool,
+    has_gdrive_profile_col: bool,
+    has_storage_class_col: bool,
     has_mirror_table: bool,
+    has_mirror_profile_col: bool,
+    has_mirror_storage_class_col: bool,
+    has_rollup_tables: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DailyRollup {
+    pub day: String,
+    pub tracked_files: u64,
+    pub local_bytes: u64,
+    pub offloaded_bytes: u64,
+    pub categories_json: String,
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TransferSummary {
+    pub provider: String,
+    pub put_samples: u64,
+    pub put_mibs_p50: Option<f64>,
+    pub get_samples: u64,
+    pub get_mibs_p50: Option<f64>,
+    pub range_samples: u64,
+    pub range_ttfb_ms_p50: Option<f64>,
+    pub range_ttfb_ms_p95: Option<f64>,
+    pub error_samples: u64,
+    pub http_429_seen: bool,
+    pub http_5xx_seen: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TrafficSummary {
+    pub uploaded_bytes_7d: u64,
+    pub downloaded_bytes_7d: u64,
+    pub uploaded_bytes_30d: u64,
+    pub downloaded_bytes_30d: u64,
+    pub put_ops_30d: u64,
+    pub get_ops_30d: u64,
+}
+
+fn table_columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return out;
+    };
+    for name in rows.flatten() {
+        out.insert(name);
+    }
+    out
 }
 
 #[allow(clippy::let_and_return)]
@@ -115,7 +177,7 @@ impl StateDb {
         conn.busy_timeout(Duration::from_secs(30))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS hash_index (
                  rel_path TEXT PRIMARY KEY,
@@ -145,6 +207,8 @@ impl StateDb {
                  pack_offset INTEGER,
                  pack_length INTEGER,
                  pack_codec TEXT,
+                 gdrive_profile TEXT,
+                 storage_class TEXT,
                  verified_at TEXT NOT NULL,
                  verify_mode TEXT NOT NULL,
                  UNIQUE(object_key, member)
@@ -181,26 +245,63 @@ impl StateDb {
                  pack_offset INTEGER,
                  pack_length INTEGER,
                  pack_codec TEXT,
+                 gdrive_profile TEXT,
+                 storage_class TEXT,
                  synced_at TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_mirror_sha256 ON mirror_index(sha256);",
+             CREATE INDEX IF NOT EXISTS idx_mirror_sha256 ON mirror_index(sha256);
+
+             CREATE TABLE IF NOT EXISTS daily_rollups (
+                 day TEXT PRIMARY KEY,
+                 tracked_files INTEGER NOT NULL,
+                 local_bytes INTEGER NOT NULL,
+                 offloaded_bytes INTEGER NOT NULL,
+                 categories_json TEXT NOT NULL,
+                 provider TEXT NOT NULL DEFAULT ''
+             );
+
+             CREATE TABLE IF NOT EXISTS transfer_samples (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at_epoch INTEGER NOT NULL,
+                 provider TEXT NOT NULL,
+                 op TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 elapsed_ms INTEGER NOT NULL,
+                 status_code INTEGER NOT NULL DEFAULT 200
+             );
+             CREATE INDEX IF NOT EXISTS idx_transfer_epoch ON transfer_samples(at_epoch);",
         )?;
-        // Idempotent migration for existing sqlite files predating pack_offset or NOT NULL member.
+        // Idempotent migration for existing sqlite files predating pack_offset, gdrive_profile, or NOT NULL member.
         for sql in [
             "ALTER TABLE remote_index ADD COLUMN pack_offset INTEGER",
             "ALTER TABLE remote_index ADD COLUMN pack_length INTEGER",
             "ALTER TABLE remote_index ADD COLUMN pack_codec TEXT",
+            "ALTER TABLE remote_index ADD COLUMN gdrive_profile TEXT",
+            "ALTER TABLE remote_index ADD COLUMN storage_class TEXT",
+            "ALTER TABLE mirror_index ADD COLUMN gdrive_profile TEXT",
+            "ALTER TABLE mirror_index ADD COLUMN storage_class TEXT",
             "UPDATE remote_index SET member = '' WHERE member IS NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_key_member ON remote_index(object_key, member)",
         ] {
             let _ = conn.execute(sql, []);
         }
         let has_pack_cols = table_has_column(&conn, "remote_index", "pack_offset");
+        let has_gdrive_profile_col = table_has_column(&conn, "remote_index", "gdrive_profile");
+        let has_storage_class_col = table_has_column(&conn, "remote_index", "storage_class");
         let has_mirror_table = table_has_column(&conn, "mirror_index", "rel_path");
+        let has_mirror_profile_col = table_has_column(&conn, "mirror_index", "gdrive_profile");
+        let has_mirror_storage_class_col = table_has_column(&conn, "mirror_index", "storage_class");
+        let has_rollup_tables = table_has_column(&conn, "daily_rollups", "day")
+            && table_has_column(&conn, "transfer_samples", "at_epoch");
         Ok(Self {
             conn,
             has_pack_cols,
+            has_gdrive_profile_col,
+            has_storage_class_col,
             has_mirror_table,
+            has_mirror_profile_col,
+            has_mirror_storage_class_col,
+            has_rollup_tables,
         })
     }
 
@@ -214,12 +315,31 @@ impl StateDb {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        let has_pack_cols = table_has_column(&conn, "remote_index", "pack_offset");
-        let has_mirror_table = table_has_column(&conn, "mirror_index", "rel_path");
+        let remote_cols = table_columns(&conn, "remote_index");
+        let mirror_cols = table_columns(&conn, "mirror_index");
+        let has_pack_cols = remote_cols.contains("pack_offset");
+        let has_gdrive_profile_col = remote_cols.contains("gdrive_profile");
+        let has_storage_class_col = remote_cols.contains("storage_class");
+        let has_mirror_table = mirror_cols.contains("rel_path");
+        let has_mirror_profile_col = mirror_cols.contains("gdrive_profile");
+        let has_mirror_storage_class_col = mirror_cols.contains("storage_class");
+        let rollup_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('daily_rollups', 'transfer_samples')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let has_rollup_tables = rollup_cnt == 2;
         Ok(Some(Self {
             conn,
             has_pack_cols,
+            has_gdrive_profile_col,
+            has_storage_class_col,
             has_mirror_table,
+            has_mirror_profile_col,
+            has_mirror_storage_class_col,
+            has_rollup_tables,
         }))
     }
 
@@ -291,8 +411,8 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         {
             let mut ins = tx.prepare(
-                "INSERT INTO remote_index(object_key, rel_path, sha256, blake3, bytes, stored_bytes, encoding, member, pack_sha256, pack_offset, pack_length, pack_codec, verified_at, verify_mode)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                "INSERT INTO remote_index(object_key, rel_path, sha256, blake3, bytes, stored_bytes, encoding, member, pack_sha256, pack_offset, pack_length, pack_codec, gdrive_profile, storage_class, verified_at, verify_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(object_key, member) DO UPDATE SET
                    rel_path=excluded.rel_path,
                    sha256=excluded.sha256,
@@ -304,6 +424,8 @@ impl StateDb {
                    pack_offset=excluded.pack_offset,
                    pack_length=excluded.pack_length,
                    pack_codec=excluded.pack_codec,
+                   gdrive_profile=excluded.gdrive_profile,
+                   storage_class=COALESCE(excluded.storage_class, remote_index.storage_class),
                    verified_at=excluded.verified_at,
                    verify_mode=excluded.verify_mode",
             )?;
@@ -322,6 +444,8 @@ impl StateDb {
                     rec.pack_offset.map(|v| v as i64),
                     rec.pack_length.map(|v| v as i64),
                     rec.pack_codec,
+                    rec.gdrive_profile,
+                    rec.storage_class,
                     rec.verified_at,
                     rec.verify_mode,
                 ])?;
@@ -331,23 +455,46 @@ impl StateDb {
         Ok(())
     }
 
-    pub fn find_remote_key_by_path_or_key(&self, norm: &str) -> Result<Option<String>> {
+    pub fn find_remote_key_and_profile_by_path_or_key(
+        &self,
+        norm: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let prof_col = if self.has_gdrive_profile_col {
+            "gdrive_profile"
+        } else {
+            "NULL AS gdrive_profile"
+        };
         self.conn
             .query_row(
-                "SELECT object_key FROM remote_index WHERE rel_path = ?1 OR object_key = ?1 ORDER BY id DESC LIMIT 1",
+                &format!(
+                    "SELECT object_key, {prof_col} FROM remote_index WHERE rel_path = ?1 OR object_key = ?1 ORDER BY id DESC LIMIT 1"
+                ),
                 params![norm],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
             .optional()
             .map_err(Into::into)
     }
 
-    fn remote_select_cols(&self) -> &'static str {
-        if self.has_pack_cols {
-            "object_key, rel_path, sha256, blake3, bytes, stored_bytes, encoding, member, pack_sha256, pack_offset, pack_length, pack_codec, verified_at, verify_mode"
+    fn remote_select_cols(&self) -> String {
+        let pack = if self.has_pack_cols {
+            "pack_offset, pack_length, pack_codec"
         } else {
-            "object_key, rel_path, sha256, blake3, bytes, stored_bytes, encoding, member, pack_sha256, NULL AS pack_offset, NULL AS pack_length, NULL AS pack_codec, verified_at, verify_mode"
-        }
+            "NULL AS pack_offset, NULL AS pack_length, NULL AS pack_codec"
+        };
+        let prof = if self.has_gdrive_profile_col {
+            "gdrive_profile"
+        } else {
+            "NULL AS gdrive_profile"
+        };
+        let sc = if self.has_storage_class_col {
+            "storage_class"
+        } else {
+            "NULL AS storage_class"
+        };
+        format!(
+            "object_key, rel_path, sha256, blake3, bytes, stored_bytes, encoding, member, pack_sha256, {pack}, {prof}, {sc}, verified_at, verify_mode"
+        )
     }
 
     pub fn find_remote_for_path_or_sha(
@@ -391,6 +538,32 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Fast sequential primary-key scan of `remote_index` (avoids SQLite temp B-tree sort under
+    /// 132+ concurrent readers) preserving row insertion order (`ORDER BY id`).
+    pub fn load_all_remotes_by_id(&self) -> Result<Vec<RemoteRecord>> {
+        let cols = self.remote_select_cols();
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {cols} FROM remote_index ORDER BY id"))?;
+        let rows = stmt.query_map([], Self::row_to_remote)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Load only `mirror_index` rows whose `rel_path` is not already present in `remote_index`
+    /// (uses `idx_remote_rel_path` inside SQLite, avoiding redundant allocations for non-dedup rows).
+    pub fn load_mirrors_missing_from_remotes(&self) -> Result<Vec<MirrorRecord>> {
+        if !self.has_mirror_table {
+            return Ok(Vec::new());
+        }
+        let cols = self.mirror_select_cols();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {cols} FROM mirror_index m
+             WHERE NOT EXISTS (SELECT 1 FROM remote_index r WHERE r.rel_path = m.rel_path)"
+        ))?;
+        let rows = stmt.query_map([], Self::row_to_mirror)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn remote_summary(&self) -> Result<(u64, u64)> {
         let (cnt, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(DISTINCT object_key), COALESCE(SUM(stored), 0)
@@ -399,6 +572,24 @@ impl StateDb {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((cnt.max(0) as u64, bytes.max(0) as u64))
+    }
+
+    pub fn stored_bytes_for_keys(&self, keys: &[String]) -> Result<std::collections::HashMap<String, u64>> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT stored_bytes FROM remote_index WHERE object_key = ?1 LIMIT 1",
+        )?;
+        for k in keys {
+            if let Some(sz) = stmt.query_row(params![k], |r| r.get::<_, i64>(0)).optional()? {
+                if sz > 0 {
+                    out.insert(k.clone(), sz as u64);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn row_to_remote(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteRecord> {
@@ -415,8 +606,10 @@ impl StateDb {
             pack_offset: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
             pack_length: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
             pack_codec: r.get(11)?,
-            verified_at: r.get(12)?,
-            verify_mode: r.get(13)?,
+            gdrive_profile: r.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
+            storage_class: r.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
+            verified_at: r.get(14)?,
+            verify_mode: r.get(15)?,
         })
     }
 
@@ -477,6 +670,22 @@ impl StateDb {
         Ok(rows)
     }
 
+    fn mirror_select_cols(&self) -> String {
+        let prof = if self.has_mirror_profile_col {
+            "gdrive_profile"
+        } else {
+            "NULL AS gdrive_profile"
+        };
+        let sc = if self.has_mirror_storage_class_col {
+            "storage_class"
+        } else {
+            "NULL AS storage_class"
+        };
+        format!(
+            "rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, pack_offset, pack_length, pack_codec, {prof}, {sc}, synced_at"
+        )
+    }
+
     pub fn upsert_mirrors(&mut self, records: &[MirrorRecord]) -> Result<()> {
         if records.is_empty() || !self.has_mirror_table {
             return Ok(());
@@ -484,8 +693,8 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO mirror_index(rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, pack_offset, pack_length, pack_codec, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO mirror_index(rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, pack_offset, pack_length, pack_codec, gdrive_profile, storage_class, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(rel_path) DO UPDATE SET
                    sha256=excluded.sha256,
                    bytes=excluded.bytes,
@@ -497,6 +706,8 @@ impl StateDb {
                    pack_offset=excluded.pack_offset,
                    pack_length=excluded.pack_length,
                    pack_codec=excluded.pack_codec,
+                   gdrive_profile=excluded.gdrive_profile,
+                   storage_class=COALESCE(excluded.storage_class, mirror_index.storage_class),
                    synced_at=excluded.synced_at",
             )?;
             for r in records {
@@ -513,6 +724,8 @@ impl StateDb {
                     r.pack_offset.map(|v| v as i64),
                     r.pack_length.map(|v| v as i64),
                     r.pack_codec,
+                    r.gdrive_profile,
+                    r.storage_class,
                     r.synced_at,
                 ])?;
             }
@@ -525,10 +738,10 @@ impl StateDb {
         if !self.has_mirror_table {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, pack_offset, pack_length, pack_codec, synced_at
-             FROM mirror_index ORDER BY rel_path",
-        )?;
+        let cols = self.mirror_select_cols();
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {cols} FROM mirror_index ORDER BY rel_path"))?;
         let rows = stmt.query_map([], Self::row_to_mirror)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -537,10 +750,10 @@ impl StateDb {
         if !self.has_mirror_table {
             return Ok(None);
         }
+        let cols = self.mirror_select_cols();
         self.conn
             .query_row(
-                "SELECT rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, pack_offset, pack_length, pack_codec, synced_at
-                 FROM mirror_index WHERE rel_path = ?1",
+                &format!("SELECT {cols} FROM mirror_index WHERE rel_path = ?1"),
                 params![rel_path],
                 Self::row_to_mirror,
             )
@@ -561,7 +774,9 @@ impl StateDb {
             pack_offset: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
             pack_length: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
             pack_codec: r.get(10)?,
-            synced_at: r.get(11)?,
+            gdrive_profile: r.get::<_, Option<String>>(11)?.filter(|s| !s.is_empty()),
+            storage_class: r.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
+            synced_at: r.get(13)?,
         })
     }
 
@@ -646,5 +861,281 @@ impl StateDb {
     pub fn wal_checkpoint_truncate(&self) -> Result<()> {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
+    }
+
+    /// Stream `(rel_path, size, mtime_ns)` from `hash_index` row-by-row with O(1) memory.
+    pub fn for_each_hash_shape<F>(&self, mut f: F) -> Result<()>
+    where
+        F: FnMut(&str, u64, i64),
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, size, mtime_ns FROM hash_index")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rel: String = row.get(0)?;
+            let sz = row.get::<_, i64>(1)?.max(0) as u64;
+            let mt: i64 = row.get(2)?;
+            f(&rel, sz, mt);
+        }
+        Ok(())
+    }
+
+    /// Stream `(rel_path_opt, object_key, bytes, encoding)` from `remote_index` with O(1) memory.
+    pub fn for_each_remote_shape<F>(&self, mut f: F) -> Result<()>
+    where
+        F: FnMut(Option<&str>, &str, u64, &str),
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, object_key, bytes, encoding FROM remote_index")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rel: Option<String> = row.get(0)?;
+            let key: String = row.get(1)?;
+            let sz = row.get::<_, i64>(2)?.max(0) as u64;
+            let enc: String = row.get(3)?;
+            f(rel.as_deref(), &key, sz, &enc);
+        }
+        Ok(())
+    }
+
+    /// Persist one compact daily rollup row per calendar day (UTC `YYYY-MM-DD`).
+    pub fn upsert_daily_rollup(&self, rollup: &DailyRollup) -> Result<()> {
+        if !self.has_rollup_tables {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO daily_rollups(day, tracked_files, local_bytes, offloaded_bytes, categories_json, provider)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(day) DO UPDATE SET
+               tracked_files=excluded.tracked_files,
+               local_bytes=excluded.local_bytes,
+               offloaded_bytes=excluded.offloaded_bytes,
+               categories_json=excluded.categories_json,
+               provider=excluded.provider",
+            params![
+                rollup.day,
+                rollup.tracked_files as i64,
+                rollup.local_bytes as i64,
+                rollup.offloaded_bytes as i64,
+                rollup.categories_json,
+                rollup.provider,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Return the closest daily rollup at or before `target_day` (`YYYY-MM-DD`) and total rollup count.
+    pub fn rollup_on_or_before(&self, target_day: &str) -> Result<Option<DailyRollup>> {
+        if !self.has_rollup_tables {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT day, tracked_files, local_bytes, offloaded_bytes, categories_json, provider
+                 FROM daily_rollups WHERE day <= ?1 ORDER BY day DESC LIMIT 1",
+                params![target_day],
+                |r| {
+                    Ok(DailyRollup {
+                        day: r.get(0)?,
+                        tracked_files: r.get::<_, i64>(1)?.max(0) as u64,
+                        local_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        offloaded_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                        categories_json: r.get(4)?,
+                        provider: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// O(1)-RAM SQLite summary of packed entries and distinct pack objects (avoids allocating a HashSet in RAM).
+    pub fn pack_reduction_summary(&self) -> Result<(u64, u64)> {
+        let (entries, unique_packs): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT object_key) FROM remote_index WHERE encoding = 'pack'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((entries.max(0) as u64, unique_packs.max(0) as u64))
+    }
+
+    /// Return the earliest daily rollup recorded in this drive's SQLite ledger.
+    pub fn earliest_rollup(&self) -> Result<Option<DailyRollup>> {
+        if !self.has_rollup_tables {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT day, tracked_files, local_bytes, offloaded_bytes, categories_json, provider
+                 FROM daily_rollups ORDER BY day ASC LIMIT 1",
+                [],
+                |r| {
+                    Ok(DailyRollup {
+                        day: r.get(0)?,
+                        tracked_files: r.get::<_, i64>(1)?.max(0) as u64,
+                        local_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        offloaded_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                        categories_json: r.get(4)?,
+                        provider: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Record one passive real transfer timing sample (prunes entries older than 30 days).
+    pub fn record_transfer_sample(
+        &self,
+        at_epoch: u64,
+        provider: &str,
+        op: &str,
+        bytes: u64,
+        elapsed_ms: u64,
+        status_code: u16,
+    ) -> Result<()> {
+        if !self.has_rollup_tables {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO transfer_samples(at_epoch, provider, op, bytes, elapsed_ms, status_code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                at_epoch as i64,
+                provider,
+                op,
+                bytes as i64,
+                elapsed_ms as i64,
+                status_code as i64,
+            ],
+        )?;
+        let cutoff = at_epoch.saturating_sub(30 * 86_400) as i64;
+        let _ = self
+            .conn
+            .execute("DELETE FROM transfer_samples WHERE at_epoch < ?1", params![cutoff]);
+        Ok(())
+    }
+
+    /// Summarize successful bytes pushed out and pulled back in over the last 7d and 30d.
+    pub fn traffic_summary(&self, now_epoch: u64) -> Result<TrafficSummary> {
+        if !self.has_rollup_tables {
+            return Ok(TrafficSummary::default());
+        }
+        let since_30d = now_epoch.saturating_sub(30 * 86_400) as i64;
+        let since_7d = now_epoch.saturating_sub(7 * 86_400) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT op,
+                    SUM(CASE WHEN at_epoch >= ?1 THEN bytes ELSE 0 END),
+                    SUM(bytes),
+                    COUNT(*)
+             FROM transfer_samples
+             WHERE at_epoch >= ?2 AND status_code < 400
+             GROUP BY op",
+        )?;
+        let mut out = TrafficSummary::default();
+        let mut rows = stmt.query(params![since_7d, since_30d])?;
+        while let Some(r) = rows.next()? {
+            let op: String = r.get(0)?;
+            let b7 = r.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64;
+            let b30 = r.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64;
+            let ops30 = r.get::<_, i64>(3)?.max(0) as u64;
+            match op.as_str() {
+                "put" => {
+                    out.uploaded_bytes_7d = out.uploaded_bytes_7d.saturating_add(b7);
+                    out.uploaded_bytes_30d = out.uploaded_bytes_30d.saturating_add(b30);
+                    out.put_ops_30d = out.put_ops_30d.saturating_add(ops30);
+                }
+                "get" | "range_get" => {
+                    out.downloaded_bytes_7d = out.downloaded_bytes_7d.saturating_add(b7);
+                    out.downloaded_bytes_30d = out.downloaded_bytes_30d.saturating_add(b30);
+                    out.get_ops_30d = out.get_ops_30d.saturating_add(ops30);
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Summarize passive transfer speeds and latencies since `since_epoch` for the primary provider
+    /// (bounded to the 4,096 most recent samples so background telemetry stays constant-memory).
+    pub fn summarize_transfers_since(&self, since_epoch: u64) -> Result<Option<TransferSummary>> {
+        if !self.has_rollup_tables {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, op, bytes, elapsed_ms, status_code
+             FROM transfer_samples
+             WHERE at_epoch >= ?1
+             ORDER BY at_epoch DESC
+             LIMIT 4096",
+        )?;
+        let mut rows = stmt.query(params![since_epoch as i64])?;
+        let mut provider = String::new();
+        let mut put_mibs: Vec<f64> = Vec::new();
+        let mut get_mibs: Vec<f64> = Vec::new();
+        let mut range_ms: Vec<f64> = Vec::new();
+        let mut error_samples = 0u64;
+        let mut http_429_seen = false;
+        let mut http_5xx_seen = false;
+        let mut total = 0u64;
+
+        while let Some(r) = rows.next()? {
+            total += 1;
+            let prov: String = r.get(0)?;
+            if provider.is_empty() {
+                provider = prov;
+            }
+            let op: String = r.get(1)?;
+            let bytes = r.get::<_, i64>(2)?.max(0) as f64;
+            let elapsed_ms = r.get::<_, i64>(3)?.max(1) as f64;
+            let status = r.get::<_, i64>(4)?.max(0) as u16;
+            if status == 429 {
+                http_429_seen = true;
+                error_samples += 1;
+                continue;
+            }
+            if status >= 500 {
+                http_5xx_seen = true;
+                error_samples += 1;
+                continue;
+            }
+            if status >= 400 {
+                error_samples += 1;
+                continue;
+            }
+            let mibs = (bytes / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+            match op.as_str() {
+                "put" => put_mibs.push(mibs),
+                "get" => get_mibs.push(mibs),
+                "range_get" => range_ms.push(elapsed_ms),
+                _ => {}
+            }
+        }
+        if total == 0 {
+            return Ok(None);
+        }
+        fn percentile(v: &mut [f64], p: f64) -> Option<f64> {
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = (((v.len() - 1) as f64) * p).round() as usize;
+            Some(v[idx.min(v.len() - 1)])
+        }
+        Ok(Some(TransferSummary {
+            provider,
+            put_samples: put_mibs.len() as u64,
+            put_mibs_p50: percentile(&mut put_mibs, 0.50),
+            get_samples: get_mibs.len() as u64,
+            get_mibs_p50: percentile(&mut get_mibs, 0.50),
+            range_samples: range_ms.len() as u64,
+            range_ttfb_ms_p50: percentile(&mut range_ms, 0.50),
+            range_ttfb_ms_p95: percentile(&mut range_ms, 0.95),
+            error_samples,
+            http_429_seen,
+            http_5xx_seen,
+        }))
     }
 }

@@ -341,7 +341,7 @@ async fn bench_local_io(total_bytes: u64, files: usize) -> Result<LocalIoBenchRe
     }
 
     let t_push = Instant::now();
-    let push = run_push(&root, &cfg, &["media".to_string()], true, true, false, false, false).await?;
+    let push = run_push(&root, &cfg, &["media".to_string()], true, true, false, false, false, false).await?;
     let push_ms = t_push.elapsed().as_secs_f64() * 1000.0;
 
     let t_pull = Instant::now();

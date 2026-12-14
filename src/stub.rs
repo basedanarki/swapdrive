@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -25,7 +25,11 @@ pub struct OffloadStub {
     #[serde(default)]
     pub dataset_id: Option<String>,
     pub encoding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_profile: Option<String>,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     #[serde(default)]
     pub member: Option<String>,
     #[serde(default)]
@@ -44,6 +48,8 @@ pub struct OffloadStub {
     pub pack_offset: Option<u64>,
     pub path: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     #[serde(default = "default_stub_version")]
     pub stub_version: u32,
 }
@@ -53,17 +59,106 @@ fn default_stub_version() -> u32 {
 }
 
 impl OffloadStub {
-    pub fn read(path: &Path) -> Option<Self> {
-        let md = fs::symlink_metadata(path).ok()?;
-        if md.file_type().is_symlink() || !md.is_file() || md.len() > 256 * 1024 {
-            return None;
-        }
-        let text = fs::read_to_string(path).ok()?;
-        let s: Self = serde_json::from_str(&text).ok()?;
+    const MAX_STUB_BYTES: usize = 256 * 1024;
+
+    fn parse_bytes(raw: &[u8]) -> Option<Self> {
+        let s: Self = serde_json::from_slice(raw).ok()?;
         if s.path.is_empty() || s.sha256.is_empty() || s.key.is_empty() || s.encoding.is_empty() {
             return None;
         }
         Some(s)
+    }
+
+    pub fn read(path: &Path) -> Option<Self> {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let md = f.metadata().ok()?;
+        if !md.is_file() || md.len() > Self::MAX_STUB_BYTES as u64 {
+            return None;
+        }
+        let len = md.len() as usize;
+        if len <= 4096 {
+            let mut buf = [0u8; 4096];
+            let mut got = 0usize;
+            while got < len {
+                let n = f.read(&mut buf[got..len]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            return Self::parse_bytes(&buf[..got]);
+        }
+        let mut buf = Vec::with_capacity(len);
+        f.take(Self::MAX_STUB_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > Self::MAX_STUB_BYTES {
+            return None;
+        }
+        Self::parse_bytes(&buf)
+    }
+
+    /// Fast path for callers that already verified `VREG` and `expected_len` via `getattrlistbulk`.
+    /// Eliminates `lstat`, `fstat`, EOF `read`, and heap allocation for standard <=4 KiB stubs.
+    pub fn read_regular_known_size(path: &Path, expected_len: u64) -> Option<Self> {
+        if expected_len == 0 || expected_len > Self::MAX_STUB_BYTES as u64 {
+            return None;
+        }
+        let len = expected_len as usize;
+        if len < 4096 {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            let mut buf = [0u8; 4096];
+            let n = f.read(&mut buf[..len + 1]).ok()?;
+            if n == len {
+                if let Some(parsed) = Self::parse_bytes(&buf[..n]) {
+                    return Some(parsed);
+                }
+            }
+        }
+        Self::read(path)
+    }
+
+    /// Read and parse a stub directly from an already-locked `File` descriptor (e.g. `FileLock::lock_existing_exclusive`).
+    /// Returns `Ok(None)` if the stub was unlinked concurrently while waiting for the lock (`nlink == 0`),
+    /// `Err(())` if the file is unreadable or contains invalid JSON, or `Ok(Some(stub))` on success.
+    pub fn read_from_locked_file(file: &mut File) -> std::result::Result<Option<Self>, ()> {
+        let md = file.metadata().map_err(|_| ())?;
+        if md.nlink() == 0 {
+            return Ok(None);
+        }
+        if !md.is_file() || md.len() > Self::MAX_STUB_BYTES as u64 {
+            return Err(());
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+        let len = md.len() as usize;
+        if len <= 4096 {
+            let mut buf = [0u8; 4096];
+            let mut got = 0usize;
+            while got < len {
+                let n = file.read(&mut buf[got..len]).map_err(|_| ())?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            return Self::parse_bytes(&buf[..got]).map(Some).ok_or(());
+        }
+        let mut buf = Vec::with_capacity(len);
+        file.take(Self::MAX_STUB_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| ())?;
+        if buf.len() > Self::MAX_STUB_BYTES {
+            return Err(());
+        }
+        Self::parse_bytes(&buf).map(Some).ok_or(())
     }
 
     pub fn to_pretty_json(&self) -> Result<String> {
@@ -91,8 +186,8 @@ pub fn real_path_from_stub(stub_path: &Path, suffix: &str) -> Option<PathBuf> {
     Some(stub_path.with_file_name(stripped))
 }
 
-/// Write a brand-new unique temporary stub via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync`.
-pub fn write_unique_stub_tmp(stub_target: &Path, stub: &OffloadStub) -> Result<PathBuf> {
+/// Compute a brand-new unique temporary stub path in the same directory as `stub_target`.
+pub fn unique_stub_tmp_path(stub_target: &Path) -> Result<PathBuf> {
     if let Ok(md) = fs::symlink_metadata(stub_target) {
         if md.file_type().is_symlink() {
             return Err(SwapError::refused("refused symlinked stub target"));
@@ -108,18 +203,42 @@ pub fn write_unique_stub_tmp(stub_target: &Path, stub: &OffloadStub) -> Result<P
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("non-utf8 stub filename"))?;
-    let tmp = parent.join(format!(
+    Ok(parent.join(format!(
         ".{stub_name}.{}.{}.tmp",
         std::process::id(),
         &Uuid::new_v4().simple().to_string()[..10]
-    ));
+    )))
+}
+
+/// Write a temporary stub strictly at `tmp` via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`
+/// and flush its data blocks (`fsync(2)` on macOS / `fdatasync` on Unix). Batch callers must
+/// issue a volume write barrier (`fsync_dir` / `F_BARRIERFSYNC`) before renaming temp stubs.
+pub fn write_unique_stub_tmp_at(tmp: &Path, stub: &OffloadStub) -> Result<()> {
+    let text = stub.to_pretty_json()?;
+    let mut f = create_unique_nofollow(tmp, 0o644)?;
+    let res = (|| -> Result<()> {
+        f.write_all(text.as_bytes())?;
+        f.flush()?;
+        crate::apfs::sync_file_for_barrier(&f)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Write a single brand-new unique temporary stub via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`
+/// with an immediate ordered write barrier (`F_BARRIERFSYNC` on macOS / `fdatasync` on Unix).
+pub fn write_unique_stub_tmp(stub_target: &Path, stub: &OffloadStub) -> Result<PathBuf> {
+    let tmp = unique_stub_tmp_path(stub_target)?;
     let text = stub.to_pretty_json()?;
     let mut f = create_unique_nofollow(&tmp, 0o644)?;
     let res = (|| -> Result<()> {
         f.write_all(text.as_bytes())?;
         f.flush()?;
-        // Ordered onto disk by the subsequent F_FULLFSYNC WAL `offload-prepare` barrier in `evict_batch`
-        // before any temp stub is renamed into place or any payload file is unlinked.
+        crate::apfs::sync_file_ordered(&f)?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -195,6 +314,34 @@ struct PrepareMember {
     staged: String,
     #[serde(default)]
     tmp_stub: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+fn stub_matches_member(stub: &OffloadStub, m: &PrepareMember) -> bool {
+    if stub.path != m.path {
+        return false;
+    }
+    if let Some(ref want_sha) = m.sha256 {
+        if !want_sha.is_empty() && stub.sha256 != *want_sha {
+            return false;
+        }
+    }
+    if let Some(ref want_key) = m.key {
+        if !want_key.is_empty() && stub.key != *want_key {
+            return false;
+        }
+    }
+    if let Some(want_bytes) = m.bytes {
+        if stub.bytes != want_bytes {
+            return false;
+        }
+    }
+    true
 }
 
 /// Recover any incomplete `offload-prepare` transactions left behind by a crash.
@@ -271,7 +418,7 @@ pub fn reconcile_journal(
                 _ => None,
             };
             let stub = stub_path_for(&p, stub_suffix);
-            resolved.push((p, sp, tp, stub));
+            resolved.push((p, sp, tp, stub, m));
         }
         if !all_safe {
             actions.push(ReconcileAction {
@@ -282,74 +429,109 @@ pub fn reconcile_journal(
             continue;
         }
 
-        let all_stubs_ready = resolved.iter().all(|(_, _, _, stub)| {
+        let all_stubs_ready = resolved.iter().all(|(_, _, _, stub, m)| {
             fs::symlink_metadata(stub)
-                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
                 .unwrap_or(false)
-                && OffloadStub::read(stub).is_some()
+                && OffloadStub::read(stub)
+                    .map(|s| stub_matches_member(&s, m))
+                    .unwrap_or(false)
         });
 
         if all_stubs_ready {
+            let mut all_unlinked = true;
             if !dry_run {
-                for (_, sp, tp, _) in &resolved {
+                for (_, sp, tp, _, _) in &resolved {
                     if let Some(t) = tp {
-                        remove_non_symlink(t);
+                        let _ = remove_non_symlink(t);
                     }
-                    remove_non_symlink(sp);
+                    if !remove_non_symlink(sp) {
+                        all_unlinked = false;
+                    }
                 }
-                append_journal(
-                    journal_path,
-                    &serde_json::json!({
-                        "at": now_iso(),
-                        "op": "offload-commit",
-                        "tx_id": tx,
-                        "reconciled": true,
-                    }),
-                )?;
+                if all_unlinked {
+                    append_journal(
+                        journal_path,
+                        &serde_json::json!({
+                            "at": now_iso(),
+                            "op": "offload-commit",
+                            "tx_id": tx,
+                            "reconciled": true,
+                        }),
+                    )?;
+                }
             }
             actions.push(ReconcileAction {
                 tx_id: tx,
-                action: if dry_run { "would_commit" } else { "committed" }.to_string(),
+                action: if dry_run {
+                    "would_commit"
+                } else if all_unlinked {
+                    "committed"
+                } else {
+                    "commit_incomplete"
+                }
+                .to_string(),
                 members: resolved.len(),
             });
         } else {
+            let mut all_cleaned = true;
             if !dry_run {
-                for (p, sp, tp, stub) in &resolved {
+                for (p, sp, tp, stub, m) in &resolved {
                     if let Some(t) = tp {
-                        remove_non_symlink(t);
+                        let _ = remove_non_symlink(t);
                     }
                     let sp_ok = fs::symlink_metadata(sp)
-                        .map(|m| m.is_file() && !m.file_type().is_symlink())
+                        .map(|md| md.is_file() && !md.file_type().is_symlink())
                         .unwrap_or(false);
-                    if sp_ok && fs::symlink_metadata(p).is_err() {
-                        fs::rename(sp, p)?;
-                        if let Some(parent) = p.parent() {
-                            let _ = fsync_dir(parent);
+                    if sp_ok {
+                        match crate::apfs::place_file_no_clobber(sp, p)? {
+                            true => {
+                                if let Some(parent) = p.parent() {
+                                    let _ = fsync_dir(parent);
+                                }
+                            }
+                            false => {
+                                // `p` already exists (restored by concurrent pull or rewritten by user);
+                                // never clobber `p`, and remove the redundant staged `.evicting` copy.
+                                if !remove_non_symlink(sp) {
+                                    all_cleaned = false;
+                                }
+                            }
                         }
                     }
                     let p_ok = fs::symlink_metadata(p)
-                        .map(|m| m.is_file() && !m.file_type().is_symlink())
+                        .map(|md| md.is_file() && !md.file_type().is_symlink())
                         .unwrap_or(false);
                     if p_ok {
-                        remove_non_symlink(stub);
+                        // Only remove stub if it belongs to this rolled-back transaction (never delete an unrelated stub).
+                        let should_rm_stub = OffloadStub::read(stub)
+                            .map(|s| stub_matches_member(&s, m))
+                            .unwrap_or(true);
+                        if should_rm_stub {
+                            let _ = remove_non_symlink(stub);
+                        }
                     }
                 }
-                append_journal(
-                    journal_path,
-                    &serde_json::json!({
-                        "at": now_iso(),
-                        "op": "offload-rollback",
-                        "tx_id": tx,
-                        "reconciled": true,
-                    }),
-                )?;
+                if all_cleaned {
+                    append_journal(
+                        journal_path,
+                        &serde_json::json!({
+                            "at": now_iso(),
+                            "op": "offload-rollback",
+                            "tx_id": tx,
+                            "reconciled": true,
+                        }),
+                    )?;
+                }
             }
             actions.push(ReconcileAction {
                 tx_id: tx,
                 action: if dry_run {
                     "would_rollback"
-                } else {
+                } else if all_cleaned {
                     "rolled_back"
+                } else {
+                    "rollback_incomplete"
                 }
                 .to_string(),
                 members: resolved.len(),
@@ -359,12 +541,147 @@ pub fn reconcile_journal(
     Ok(actions)
 }
 
-fn remove_non_symlink(path: &Path) {
-    if let Ok(md) = fs::symlink_metadata(path) {
-        if !md.file_type().is_symlink() {
-            let _ = fs::remove_file(path);
+fn remove_non_symlink(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(md) if !md.file_type().is_symlink() => match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        },
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadIntentMember {
+    pub rel_path: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub blake3: Option<String>,
+    pub bytes: u64,
+    pub encoding: String,
+    #[serde(default)]
+    pub member: Option<String>,
+    #[serde(default)]
+    pub pack_sha256: Option<String>,
+    #[serde(default)]
+    pub pack_offset: Option<u64>,
+    #[serde(default)]
+    pub pack_length: Option<u64>,
+    #[serde(default)]
+    pub pack_codec: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadIntentRecord {
+    pub tx_id: String,
+    pub object_key: String,
+    pub expected_stored_bytes: u64,
+    #[serde(default)]
+    pub conflict_policy: Option<String>,
+    #[serde(default)]
+    pub is_cas_key: Option<bool>,
+    pub members: Vec<UploadIntentMember>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingMultipartAbort {
+    pub object_key: String,
+    pub upload_id: String,
+}
+
+/// Return any `multipart-abort-failed` journal records that lack a matching `multipart-abort-resolved`.
+pub fn pending_multipart_aborts(journal_path: &Path) -> Result<Vec<PendingMultipartAbort>> {
+    let Ok(md) = fs::symlink_metadata(journal_path) else {
+        return Ok(Vec::new());
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(journal_path)?;
+    let mut pending: Vec<PendingMultipartAbort> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut resolved: HashSet<(String, String)> = HashSet::new();
+
+    for line in content.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(op) = v.get("op").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let (Some(key), Some(uid)) = (
+            v.get("object_key").and_then(|x| x.as_str()),
+            v.get("upload_id").and_then(|x| x.as_str()),
+        ) else {
+            continue;
+        };
+        match op {
+            "multipart-abort-failed" => {
+                let k = (key.to_string(), uid.to_string());
+                if seen.insert(k.clone()) {
+                    pending.push(PendingMultipartAbort {
+                        object_key: k.0,
+                        upload_id: k.1,
+                    });
+                }
+            }
+            "multipart-abort-resolved" => {
+                resolved.insert((key.to_string(), uid.to_string()));
+            }
+            _ => {}
         }
     }
+    Ok(pending
+        .into_iter()
+        .filter(|p| !resolved.contains(&(p.object_key.clone(), p.upload_id.clone())))
+        .collect())
+}
+
+/// Return any `upload-intent` journal records that lack a matching `upload-commit` or `upload-abort`.
+pub fn pending_upload_intents(journal_path: &Path) -> Result<Vec<UploadIntentRecord>> {
+    let Ok(md) = fs::symlink_metadata(journal_path) else {
+        return Ok(Vec::new());
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(journal_path)?;
+    let mut intents: Vec<UploadIntentRecord> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut finished: HashSet<String> = HashSet::new();
+
+    for line in content.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        match v.get("op").and_then(|x| x.as_str()) {
+            Some("upload-intent") => {
+                if let Ok(rec) = serde_json::from_value::<UploadIntentRecord>(v) {
+                    if let Some(&idx) = seen.get(&rec.tx_id) {
+                        intents[idx] = rec;
+                    } else {
+                        seen.insert(rec.tx_id.clone(), intents.len());
+                        intents.push(rec);
+                    }
+                }
+            }
+            Some("upload-commit" | "upload-abort") => {
+                finished.insert(tx.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(intents
+        .into_iter()
+        .filter(|it| !finished.contains(&it.tx_id) && !it.members.is_empty())
+        .collect())
 }
 
 /// Relative paths fetched back within `hold_hours` so eviction does not immediately re-offload them.
@@ -471,7 +788,9 @@ mod tests {
             mtime_ns: None,
             mode: Some(0o644),
             key: "b.bin".into(),
+            manifest_sha256: None,
             encoding: "identity".into(),
+            gdrive_profile: None,
             member: None,
             pack_offset: None,
             pack_length: None,
@@ -479,6 +798,7 @@ mod tests {
             offloaded_at: Some(now_iso()),
             bucket: Some("test".into()),
             dataset_id: None,
+            storage_class: None,
         };
         fs::write(root.join("b.bin.offloaded"), stub.to_pretty_json().unwrap()).unwrap();
         append_journal(

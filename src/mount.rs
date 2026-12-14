@@ -156,6 +156,11 @@ pub fn start_mount(root: &Path, cfg: &SwapConfig, cfg_path: &Path) -> Result<Mou
             "mount is only needed for remote S3/R2 backends (local backend is already on disk)",
         ));
     }
+    if cfg.backend.kind == BackendKind::Gdrive {
+        return Err(SwapError::refused(
+            "mount is only available for S3/R2 backends; use `swapdrive pull` for 1-request Range restores from Google Drive",
+        ));
+    }
     if cfg.is_stop_present(root) {
         let _ = unmount_only(root, cfg);
         return Err(SwapError::refused(format!(
@@ -267,17 +272,17 @@ pub fn start_mount(root: &Path, cfg: &SwapConfig, cfg_path: &Path) -> Result<Mou
         &cfg.mount.attr_timeout,
     ])
     .args(&cfg.mount.extra_args)
-    .env_remove("RCLONE_CONFIG_COLDRO_ACCESS_KEY_ID")
-    .env_remove("RCLONE_CONFIG_COLDRO_SECRET_ACCESS_KEY")
-    .env_remove("RCLONE_CONFIG_COLDRO_ENDPOINT")
-    .env("RCLONE_CONFIG_COLDRO_TYPE", "s3")
-    .env("RCLONE_CONFIG_COLDRO_PROVIDER", "Cloudflare")
-    .env("RCLONE_CONFIG_COLDRO_REGION", &region)
-    .env("RCLONE_CONFIG_COLDRO_NO_CHECK_BUCKET", "true")
-    .env("RCLONE_CONFIG_COLDRO_ENDPOINT", &creds.endpoint)
-    .env("RCLONE_CONFIG_COLDRO_ACCESS_KEY_ID", creds.access_key_id.expose())
+    .env_remove("RCLONE_CONFIG_SWAPRO_ACCESS_KEY_ID")
+    .env_remove("RCLONE_CONFIG_SWAPRO_SECRET_ACCESS_KEY")
+    .env_remove("RCLONE_CONFIG_SWAPRO_ENDPOINT")
+    .env("RCLONE_CONFIG_SWAPRO_TYPE", "s3")
+    .env("RCLONE_CONFIG_SWAPRO_PROVIDER", "Cloudflare")
+    .env("RCLONE_CONFIG_SWAPRO_REGION", &region)
+    .env("RCLONE_CONFIG_SWAPRO_NO_CHECK_BUCKET", "true")
+    .env("RCLONE_CONFIG_SWAPRO_ENDPOINT", &creds.endpoint)
+    .env("RCLONE_CONFIG_SWAPRO_ACCESS_KEY_ID", creds.access_key_id.expose())
     .env(
-        "RCLONE_CONFIG_COLDRO_SECRET_ACCESS_KEY",
+        "RCLONE_CONFIG_SWAPRO_SECRET_ACCESS_KEY",
         creds.secret_access_key.expose(),
     )
     .stdin(Stdio::null())

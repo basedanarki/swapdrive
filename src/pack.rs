@@ -1,15 +1,22 @@
-use crate::apfs::open_nofollow_readonly;
+use crate::apfs::{finalize_fd_mtime_mode, open_nofollow_readonly};
 use crate::config::PackCompression;
 use crate::error::SwapError;
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use flate2::read::GzDecoder;
 use flate2::Compression;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    static EXTRACT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Debug)]
 pub struct PackMemberInput {
@@ -23,6 +30,7 @@ pub struct PackMemberInput {
 #[derive(Clone, Debug)]
 pub struct BuiltPack {
     pub archive_path: PathBuf,
+    pub archive_mem: Option<Bytes>,
     pub archive_bytes: u64,
     pub archive_sha256: String,
     pub included: Vec<PackMemberInput>,
@@ -74,6 +82,9 @@ impl<W: Write> HashingWriter<W> {
             written: 0,
         }
     }
+    fn finish_with_inner(self) -> (String, u64, W) {
+        (hex::encode(self.hasher.finalize()), self.written, self.inner)
+    }
     fn finish(self) -> (String, u64) {
         (hex::encode(self.hasher.finalize()), self.written)
     }
@@ -116,6 +127,7 @@ pub fn build_verified_pack(
             let _ = fs::remove_file(dest_path);
             return Ok(BuiltPack {
                 archive_path: dest_path.to_path_buf(),
+                archive_mem: None,
                 archive_bytes: 0,
                 archive_sha256: String::new(),
                 included: Vec::new(),
@@ -130,6 +142,7 @@ pub fn build_verified_pack(
             Ok((sha, nbytes, member_offsets)) => {
                 return Ok(BuiltPack {
                     archive_path: dest_path.to_path_buf(),
+                    archive_mem: None,
                     archive_bytes: nbytes,
                     archive_sha256: sha,
                     included: members,
@@ -146,6 +159,125 @@ pub fn build_verified_pack(
         }
     }
     unreachable!()
+}
+
+/// Build an uncompressed deterministic tar archive directly in RAM while reading and
+/// SHA-256-verifying all members in parallel (avoiding disk staging write + read-back + unlink).
+/// Produces byte-for-byte identical archives and `member_offsets` to `build_verified_pack`.
+pub fn build_verified_pack_in_memory(mut members: Vec<PackMemberInput>) -> Result<BuiltPack> {
+    members.sort_by(|a, b| a.member_name.cmp(&b.member_name));
+    if members.is_empty() {
+        return Ok(BuiltPack {
+            archive_path: PathBuf::new(),
+            archive_mem: None,
+            archive_bytes: 0,
+            archive_sha256: String::new(),
+            included: Vec::new(),
+            changed: Vec::new(),
+            member_offsets: HashMap::new(),
+            pack_codec: "none",
+            content_type: "application/x-tar",
+        });
+    }
+
+    let verify_read = |m: PackMemberInput| -> (PackMemberInput, Option<Vec<u8>>) {
+        let Ok(mut f) = open_nofollow_readonly(&m.abs_path) else {
+            return (m, None);
+        };
+        let want = m.expected_bytes as usize;
+        let mut buf = Vec::with_capacity(want);
+        let mut limited = (&mut f).take(m.expected_bytes.saturating_add(1));
+        if limited.read_to_end(&mut buf).is_err() {
+            return (m, None);
+        }
+        if buf.len() != want {
+            return (m, None);
+        }
+        let got_sha = hex::encode(Sha256::digest(&buf));
+        if got_sha != m.expected_sha256 {
+            return (m, None);
+        }
+        (m, Some(buf))
+    };
+
+    let read_results: Vec<(PackMemberInput, Option<Vec<u8>>)> = if members.len() >= 8 {
+        let threads = if cfg!(target_os = "macos") {
+            num_cpus::get().clamp(2, 6)
+        } else {
+            num_cpus::get().clamp(2, 8)
+        };
+        match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => pool.install(|| members.into_par_iter().map(verify_read).collect()),
+            Err(_) => members.into_iter().map(verify_read).collect(),
+        }
+    } else {
+        members.into_iter().map(verify_read).collect()
+    };
+
+    let mut included_with_data: Vec<(PackMemberInput, Vec<u8>)> =
+        Vec::with_capacity(read_results.len());
+    let mut dropped: Vec<PackMemberInput> = Vec::new();
+    let mut est_bytes: usize = 2048;
+    for (m, data_opt) in read_results {
+        match data_opt {
+            Some(data) => {
+                let padded = (data.len() + 511) & !511;
+                est_bytes = est_bytes.saturating_add(padded + 1024);
+                included_with_data.push((m, data));
+            }
+            None => dropped.push(m),
+        }
+    }
+
+    if included_with_data.is_empty() {
+        return Ok(BuiltPack {
+            archive_path: PathBuf::new(),
+            archive_mem: None,
+            archive_bytes: 0,
+            archive_sha256: String::new(),
+            included: Vec::new(),
+            changed: dropped,
+            member_offsets: HashMap::new(),
+            pack_codec: "none",
+            content_type: "application/x-tar",
+        });
+    }
+
+    let out_vec = Vec::with_capacity(est_bytes);
+    let hw = HashingWriter::new(out_vec);
+    let mut builder = tar::Builder::new(hw);
+    let mut offsets = HashMap::with_capacity(included_with_data.len());
+    let mut included = Vec::with_capacity(included_with_data.len());
+    for (m, data) in included_with_data {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(m.expected_bytes);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, &m.member_name, data.as_slice())?;
+        let after = builder.get_ref().written;
+        let padded = (m.expected_bytes + 511) & !511;
+        let payload_offset = after.saturating_sub(padded);
+        offsets.insert(m.member_name.clone(), (payload_offset, m.expected_bytes));
+        included.push(m);
+    }
+    builder.finish()?;
+    let mut hw = builder.into_inner()?;
+    hw.flush()?;
+    let (sha, nbytes, raw_vec) = hw.finish_with_inner();
+    Ok(BuiltPack {
+        archive_path: PathBuf::new(),
+        archive_mem: Some(Bytes::from(raw_vec)),
+        archive_bytes: nbytes,
+        archive_sha256: sha,
+        included,
+        changed: dropped,
+        member_offsets: offsets,
+        pack_codec: "none",
+        content_type: "application/x-tar",
+    })
 }
 
 type PackBuildSuccess = (String, u64, HashMap<String, (u64, u64)>);
@@ -284,21 +416,50 @@ pub fn extract_range_verified_file(
     dest_part: &Path,
     expected_sha256: &str,
 ) -> Result<u64> {
-    let res = (|| -> Result<u64> {
+    extract_range_verified_and_finalize(
+        file,
+        offset,
+        length,
+        dest_part,
+        expected_sha256,
+        None,
+        None,
+    )?;
+    Ok(length)
+}
+
+/// Extract one uncompressed tar member via `pread` using a thread-local buffer, verify exact
+/// SHA-256, and apply `futimens`/`fchmod`/`fstat` directly on the open file descriptor.
+pub fn extract_range_verified_and_finalize(
+    file: &File,
+    offset: u64,
+    length: u64,
+    dest_part: &Path,
+    expected_sha256: &str,
+    mtime_ns: Option<i64>,
+    mode: Option<u32>,
+) -> Result<Option<fs::Metadata>> {
+    let res = (|| -> Result<Option<fs::Metadata>> {
         let mut out = File::create(dest_part)?;
         let mut sha = Sha256::new();
         let mut rem = length;
         let mut pos = offset;
         let chunk_cap = (length as usize).clamp(1, 1 << 20);
-        let mut buf = vec![0u8; chunk_cap];
-        while rem > 0 {
-            let n = (rem as usize).min(buf.len());
-            file.read_exact_at(&mut buf[..n], pos)?;
-            out.write_all(&buf[..n])?;
-            sha.update(&buf[..n]);
-            pos += n as u64;
-            rem -= n as u64;
-        }
+        EXTRACT_BUF.with(|cell| -> Result<()> {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < chunk_cap {
+                buf.resize(chunk_cap, 0);
+            }
+            while rem > 0 {
+                let n = (rem as usize).min(chunk_cap);
+                file.read_exact_at(&mut buf[..n], pos)?;
+                out.write_all(&buf[..n])?;
+                sha.update(&buf[..n]);
+                pos += n as u64;
+                rem -= n as u64;
+            }
+            Ok(())
+        })?;
         out.flush()?;
         let got = hex::encode(sha.finalize());
         if got != expected_sha256 {
@@ -308,7 +469,47 @@ pub fn extract_range_verified_file(
                 &got[..12]
             )));
         }
-        Ok(length)
+        Ok(finalize_fd_mtime_mode(&out, mtime_ns, mode))
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(dest_part);
+    }
+    res
+}
+
+/// Extract one uncompressed tar member directly from an in-memory pack byte slice, verify exact
+/// SHA-256 before touching disk, write once, and apply `futimens`/`fchmod`/`fstat` on the open fd.
+pub fn extract_slice_verified_and_finalize(
+    pack_bytes: &[u8],
+    offset: u64,
+    length: u64,
+    dest_part: &Path,
+    expected_sha256: &str,
+    mtime_ns: Option<i64>,
+    mode: Option<u32>,
+) -> Result<Option<fs::Metadata>> {
+    let start = offset as usize;
+    let end = start
+        .checked_add(length as usize)
+        .ok_or_else(|| SwapError::remote("pack slice offset overflow"))?;
+    let slice = pack_bytes.get(start..end).ok_or_else(|| {
+        SwapError::remote(format!(
+            "pack slice @{offset}+{length} exceeds archive size {}",
+            pack_bytes.len()
+        ))
+    })?;
+    let got = hex::encode(Sha256::digest(slice));
+    if got != expected_sha256 {
+        return Err(SwapError::remote(format!(
+            "pack range @{offset}+{length} sha256 mismatch: expected {}, got {}",
+            &expected_sha256[..12.min(expected_sha256.len())],
+            &got[..12]
+        )));
+    }
+    let res = (|| -> Result<Option<fs::Metadata>> {
+        let mut out = File::create(dest_part)?;
+        out.write_all(slice)?;
+        Ok(finalize_fd_mtime_mode(&out, mtime_ns, mode))
     })();
     if res.is_err() {
         let _ = fs::remove_file(dest_part);
@@ -443,5 +644,45 @@ mod tests {
             assert_eq!(n, 4096);
             assert_eq!(fs::read(&out).unwrap(), vec![42u8; 4096]);
         }
+    }
+
+    #[test]
+    fn in_memory_pack_matches_disk_pack_byte_for_byte() {
+        let dir = TempDir::new().unwrap();
+        let mut inputs = Vec::new();
+        for i in 0..12usize {
+            let p = dir.path().join(format!("f_{i:02}.bin"));
+            let payload: Vec<u8> = (0..(1000 + i * 317)).map(|b| ((b + i) & 0xFF) as u8).collect();
+            fs::write(&p, &payload).unwrap();
+            let sha = sha256_path(&p, 65536).unwrap();
+            inputs.push(PackMemberInput {
+                rel_path: format!("sub/f_{i:02}.bin"),
+                abs_path: p,
+                member_name: sha.clone(),
+                expected_bytes: payload.len() as u64,
+                expected_sha256: sha,
+            });
+        }
+        // Add one mutated member to verify both drop it identically.
+        let bad_p = dir.path().join("bad.bin");
+        fs::write(&bad_p, b"mutated-now").unwrap();
+        inputs.push(PackMemberInput {
+            rel_path: "sub/bad.bin".into(),
+            abs_path: bad_p,
+            member_name: "0000_bad".into(),
+            expected_bytes: 11,
+            expected_sha256: "0".repeat(64),
+        });
+
+        let disk_path = dir.path().join("disk.tar");
+        let disk = build_verified_pack(&disk_path, inputs.clone(), PackCompression::None, 0).unwrap();
+        let mem = build_verified_pack_in_memory(inputs).unwrap();
+
+        assert_eq!(mem.archive_sha256, disk.archive_sha256);
+        assert_eq!(mem.archive_bytes, disk.archive_bytes);
+        assert_eq!(mem.member_offsets, disk.member_offsets);
+        assert_eq!(mem.included.len(), 12);
+        assert_eq!(mem.changed.len(), 1);
+        assert_eq!(mem.archive_mem.as_ref().unwrap().as_ref(), fs::read(&disk_path).unwrap().as_slice());
     }
 }

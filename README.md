@@ -18,7 +18,7 @@
   <img src="./docs/benchmark.png" width="100%" alt="SwapDrive vs rclone benchmark showing up to 13.2x faster uploads, 1,000x fewer R2/S3 objects, and 4x less restored SSD space" />
 </p>
 
-SwapDrive is a native Rust CLI that keeps active files hot on your SSD and swaps cold folders (datasets, renders, scratch, archives) out to your own Cloudflare R2 or S3 bucket as tiny `.offloaded` JSON stubs.
+SwapDrive is a native Rust CLI that keeps active files hot on your SSD and swaps cold folders (datasets, renders, scratch, archives) out to your own Cloudflare R2, Backblaze B2, AWS S3, self-hosted S3 (VersityGW, Garage, RustFS), or Google Drive (20-30 TB Google AI Ultra / Google One) storage as tiny `.offloaded` JSON stubs.
 
 Agents can read stubs safely without triggering surprise 40 GB downloads, pull a single file out of a packed archive in 1 HTTP Range request, and restore cloned trees using 4x less disk via APFS `clonefile(2)` / Linux `FICLONE`.
 
@@ -94,11 +94,45 @@ swapdrive rm work/renders/unused.mp4 --execute
 
 # One-shot maintenance: reconcile WAL + sync mirrors + enforce hot cap + local GC
 swapdrive auto --execute
+swapdrive auto --push-cold --execute    # also upload + WAL-evict cold un-uploaded files above hot_cap_bytes
+
+# Read-only remote inventory (RO credentials only), local workload insights (JSON or branded HTML), and feedback
+swapdrive remote inventory --json
+swapdrive insights --json
+swapdrive insights --html insights.html
+swapdrive feedback "Love the pack pulls" --model claude-sonnet-4 --send
 
 # Activate automatic background maintenance (macOS launchd / Linux systemd --user)
 swapdrive schedule install
 swapdrive schedule status
 ```
+
+### Option 3: Use Google Drive (20-30 TB Google AI Ultra / Google One)
+
+Turn spare Google Drive storage into an agent-safe swap drive completely isolated from the macOS Google Drive desktop app. SwapDrive authenticates via standard OAuth2 PKCE with the non-sensitive `drive.file` scope (sandboxed strictly to folders SwapDrive creates under `SwapDrive/<drive>`), auto-names each account from its Google email, packs small files into 256 MiB PAX tar archives to avoid Drive's file-creation rate limits, caches Drive IDs locally for 1-request HTTP `206 Range` pulls, verifies Google's server-side `sha256Checksum`, and adapts concurrency automatically with passive AIMD plus optional `swapdrive bench tune --apply`.
+
+```sh
+# 1. Authenticate one or more Google accounts (auto-named from your Google account email)
+swapdrive auth add gdrive --credentials-json ~/Downloads/client_secret.json
+swapdrive auth add gdrive   # optional: connect a second account (or pass --profile <alias>)
+
+# 2. Check live remaining quota and rolling 24h upload headroom across all connected accounts
+swapdrive auth profiles --refresh
+
+# 3. Initialize a drive bound cleanly to one Google account (accepts profile slug or email)
+swapdrive init --preset gdrive --name my-ultra --bucket my-ultra-swap --gdrive-profile you@gmail.com
+
+# 4. Optional: measure your network's fastest transport & concurrency (works for R2, S3, B2, and Google Drive)
+swapdrive bench tune --apply
+swapdrive config tuning
+
+# 5. Verify auth, then push/evict and pull like any S3/R2 drive
+swapdrive doctor --remote
+swapdrive push renders/ --execute --evict
+swapdrive pull renders/clip01.mp4
+```
+
+You can inspect connected accounts anytime with `swapdrive auth profiles --refresh`, pin a specific folder to a second Google account via `[[policy.rules]] gdrive_profile = "<alias>"`, override any auto-tuned `[transfer]` knob in `swapdrive.toml` (`0` = auto) or via `--set`, and remove a profile with `swapdrive auth logout gdrive --profile you@gmail.com`. Google Drive enforces a rolling 750 GB / 24h upload cap per account, so the `gdrive` preset defaults `transfer.per_run_upload_cap_bytes = "700GiB"`.
 
 ## Why SwapDrive
 
@@ -107,7 +141,7 @@ swapdrive schedule status
 - **1,000x fewer S3/R2 objects, 1-request surgical pulls:** Packs small files into uncompressed PAX tar archives with byte offsets (`pack_offset`, `pack_length`) stored on every stub and in local SQLite. Pulling 1 file out of a 1,000-file pack issues **1 HTTP `206 Range` GET** (32 KiB instead of 31.74 MiB).
 - **4x less restored SSD space on cloned trees:** Pull-side SHA-256 deduplication downloads each unique payload once and clones siblings with APFS `clonefile(2)` (macOS) or `FICLONE` (Linux btrfs/XFS).
 - **Zero-dependency local benchmark:** Run `swapdrive bench compare` to benchmark `swapdrive` against your installed `rclone`, `s5cmd`, `restic`, and `rustic` using SwapDrive's built-in Rust loopback S3 server (no Docker, no Python, no cloud credentials required).
-- **Crash-safe and fail-closed:** Transactional write-ahead log (`.swapdrive/offload-journal.jsonl`) replays interrupted evictions via `reconcile`, native macOS `libproc` / Linux `/proc/<pid>/fd` open-file detection skips in-use files in ~32 ms without `lsof` NFS stalls, a free-disk floor blocks unsafe pulls (exit code `4`), and touching `.swapdrive/STOP` immediately halts all writes (exit code `2`).
+- **Crash-safe, concurrent, and fail-closed:** Transactional write-ahead log (`.swapdrive/offload-journal.jsonl`) replays interrupted evictions via `reconcile`, reader/writer lock separation lets foreground `pull`, `status`, `ls`, `info`, `insights`, and `remote inventory` run concurrently while background `push`/`enforce`/`auto` holds a scoped `write.lock` lease, native macOS `libproc` / Linux `/proc/<pid>/fd` open-file detection skips in-use files in ~32 ms without `lsof` NFS stalls, a free-disk floor blocks unsafe pulls (exit code `4`), `budget.max_monthly_usd` + `transfer.per_run_upload_cap_bytes` cap unattended autopilot spend, and touching `.swapdrive/STOP` immediately halts all writes (exit code `2`).
 
 ## Benchmark Summary
 
@@ -136,7 +170,7 @@ swapdrive bench compare --rounds 3 --html benchmark.html
 
 ## Policy Model (`swapdrive.toml`)
 
-See [examples/media-studio.toml](examples/media-studio.toml), [examples/ml-research.toml](examples/ml-research.toml), and [examples/folder-mirror.toml](examples/folder-mirror.toml).
+See [examples/media-studio.toml](examples/media-studio.toml), [examples/ml-research.toml](examples/ml-research.toml), [examples/folder-mirror.toml](examples/folder-mirror.toml), [examples/gdrive-ultra.toml](examples/gdrive-ultra.toml), and [examples/swarm-archive.toml](examples/swarm-archive.toml).
 
 Precedence from highest to lowest:
 
@@ -157,14 +191,19 @@ Every subcommand supports global `--json` and inline config overrides (`--set tr
 | `2` | `refused` | Policy refusal, active lock, or `.swapdrive/STOP` kill switch set |
 | `3` | `auth` | Missing or invalid credentials |
 | `4` | `disk_floor` | Restore would breach `budget.min_host_free_bytes` |
+| `5` | `conflict` | Conditional-create (`If-None-Match: *`) conflict or CAS integrity mismatch |
 
 ## "Wait, what are you selling me?"
 
-Nothing. SwapDrive is MIT licensed, runs locally as a single ~5 MB Rust binary, and talks directly to your own Cloudflare R2 or S3-compatible bucket (Backblaze B2, Tigris, MinIO, AWS S3). No account, no telemetry, no hosted proxy.
+Nothing. SwapDrive is MIT licensed, runs locally as a single ~12 MB Rust binary, and talks directly to your own Cloudflare R2, Backblaze B2, AWS S3, self-hosted S3-compatible bucket, or Google Drive account. No account and no hosted proxy.
 
-## Safety Contract
+**Anonymous telemetry (opt-out, zero PII):** To focus filetype, OS, and provider speed optimizations on what users actually run, SwapDrive sends at most one gzipped ping per active day after a one-time notice (<1 KB/day, ~300 KB/year of gzipped payload per drive even when swapping 10+ TB; random rotatable local ID + coarse buckets; zero paths, names, or secrets; nothing sent on first run). Run `swapdrive insights` for your own local report, inspect exact JSON with `swapdrive telemetry preview`, or opt out anytime with `swapdrive telemetry disable` or `DO_NOT_TRACK=1` (full schema, 50-machine reporting floor, and collector code in [docs/telemetry.md](docs/telemetry.md)).
 
-See [STANDARDS.md](STANDARDS.md) for the `.offloaded` stub schema, transactional WAL protocol, APFS/reflink accounting rules, read/write credential separation, and Cloudflare R2 multipart checksum compatibility notes.
+## Safety Contract and Swarm Guides
+
+- [STANDARDS.md](STANDARDS.md): `.offloaded` stub schema, transactional WAL protocol, APFS/reflink accounting rules, read/write credential separation, and Cloudflare R2 multipart checksum compatibility notes.
+- [docs/swarm-host-tuning.md](docs/swarm-host-tuning.md): Personal hardware tuning for multi-agent swarms (capping Git `pack.windowMemory` / `maintenance.auto` RAM storms, keeping large artifacts out of `.git/objects`, macOS swap headroom, and Spotlight hygiene).
+- [examples/swarm-archive.toml](examples/swarm-archive.toml): Immutable CAS + `STANDARD_IA` + read-only manifest cache preset for 100+ agent swarms.
 
 ## License
 

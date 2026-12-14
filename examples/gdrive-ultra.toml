@@ -1,0 +1,61 @@
+# Example: Google Drive / Google AI Ultra swap drive (20-30 TiB included storage)
+# Authenticate one or more Google accounts once (auto-named from your Google email):
+#   swapdrive auth add gdrive --credentials-json ~/.config/swapdrive/gdrive-client-secret.json
+#   swapdrive auth add gdrive   # sign in with a second account in the browser
+# Check live remaining storage and rolling 24h upload headroom:
+#   swapdrive auth profiles --refresh
+# Measure and save the fastest transport + concurrency for your current network:
+#   swapdrive bench tune --apply
+
+version = 1
+
+[drive]
+name = "studio-ultra"
+root = "."
+
+[backend]
+kind = "gdrive"
+bucket = "studio-ultra"
+# Assign this project cleanly to one Google account (slug or email when passed to `init`).
+gdrive_profile = "work"
+gdrive_root_folder = "SwapDrive"
+storage_usd_per_gb_month = 0.0
+class_a_usd_per_million = 0.0
+class_b_usd_per_million = 0.0
+
+[layout]
+mode = "hybrid"
+pack_enabled = true
+pack_min_files = 4
+standalone_min_bytes = "8MiB"
+pack_max_bytes = "256MiB"
+pack_compression = "none"
+
+[transfer]
+# `0` = auto-tuned from ~/.config/swapdrive/net-tune.json (via `swapdrive bench tune --apply`),
+# host CPU/RAM, and passive online AIMD concurrency control.
+# Inspect resolved values with `swapdrive config tuning`, or set explicit values to override.
+upload_concurrency = 0
+download_concurrency = 0
+multipart_chunk_bytes = "0B"
+range_download_threshold_bytes = "8MiB"
+range_download_chunk_bytes = "0B"
+range_download_concurrency = 0
+verify_after_put = "checksum"
+per_run_upload_cap_bytes = "700GiB"
+remote_cap_bytes = "28TiB"
+
+[budget]
+enabled = true
+hot_cap_bytes = "16GiB"
+low_water_bytes = "12GiB"
+
+# Optional: pin a specific folder to a second Google account cleanly (all other folders use `backend.gdrive_profile`).
+[[policy.rules]]
+match = ["datasets/**"]
+action = "offload"
+gdrive_profile = "personal"
+
+[[policy.rules]]
+match = ["deliverables/**"]
+action = "mirror"

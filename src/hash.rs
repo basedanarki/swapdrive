@@ -1,9 +1,15 @@
 use anyhow::{Context, Result};
 use regex::bytes::Regex as BytesRegex;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+thread_local! {
+    static HASH_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SECRET_HEAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -27,36 +33,68 @@ pub fn hash_reader_full(
 ) -> Result<HashOutcome> {
     file.seek(SeekFrom::Start(0))?;
     let cap = buf_bytes.clamp(64 * 1024, 32 * 1024 * 1024);
-    let mut buf = vec![0u8; cap];
     let mut sha = Sha256::new();
     let mut b3 = compute_blake3.then(blake3::Hasher::new);
-    let mut head: Vec<u8> = Vec::with_capacity(secret_scan_max.min(64 * 1024));
     let mut magic_buf = [0u8; 16];
     let mut magic_len = 0usize;
+    let want_secret = secret_re.is_some() && secret_scan_max > 0;
+    let mut secret_done = !want_secret;
+    let mut has_secret = false;
 
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    HASH_BUF.with(|buf_cell| -> Result<()> {
+        let mut buf = buf_cell.borrow_mut();
+        if buf.len() < cap {
+            buf.resize(cap, 0);
         }
-        let slice = &buf[..n];
-        if magic_len < 16 {
-            let take = (16 - magic_len).min(n);
-            magic_buf[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
-            magic_len += take;
-        }
-        if secret_re.is_some() && head.len() < secret_scan_max {
-            let take = (secret_scan_max - head.len()).min(n);
-            head.extend_from_slice(&slice[..take]);
-        }
-        sha.update(slice);
-        if let Some(ref mut h) = b3 {
-            h.update(slice);
-        }
-    }
+        SECRET_HEAD.with(|head_cell| -> Result<()> {
+            let mut head = head_cell.borrow_mut();
+            head.clear();
+            let mut first_chunk = true;
+            loop {
+                let n = file.read(&mut buf[..cap])?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &buf[..n];
+                if magic_len < 16 {
+                    let take = (16 - magic_len).min(n);
+                    magic_buf[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
+                    magic_len += take;
+                }
+                if !secret_done {
+                    if first_chunk && n >= secret_scan_max {
+                        // Zero-copy fast path: scan the first chunk in place without copying into `head`.
+                        has_secret = secret_re
+                            .map(|re| re.is_match(&slice[..secret_scan_max]))
+                            .unwrap_or(false);
+                        secret_done = true;
+                    } else {
+                        let take = (secret_scan_max - head.len()).min(n);
+                        head.extend_from_slice(&slice[..take]);
+                        if head.len() >= secret_scan_max {
+                            has_secret = secret_re
+                                .map(|re| re.is_match(&head))
+                                .unwrap_or(false);
+                            secret_done = true;
+                            head.clear();
+                        }
+                    }
+                }
+                first_chunk = false;
+                sha.update(slice);
+                if let Some(ref mut h) = b3 {
+                    h.update(slice);
+                }
+            }
+            if !secret_done && !head.is_empty() {
+                has_secret = secret_re.map(|re| re.is_match(&head)).unwrap_or(false);
+            }
+            head.clear();
+            Ok(())
+        })
+    })?;
 
     let is_sqlite = magic_len == 16 && &magic_buf == SQLITE_MAGIC;
-    let has_secret = secret_re.map(|re| re.is_match(&head)).unwrap_or(false);
 
     Ok(HashOutcome {
         sha256: hex::encode(sha.finalize()),
@@ -80,14 +118,21 @@ pub fn blake3_file_rayon(path: &Path) -> Result<String> {
     if h.update_mmap_rayon(path).is_err() {
         let mut f = crate::apfs::open_nofollow_readonly(path)
             .with_context(|| format!("blake3 open failed for {}", path.display()))?;
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
+        HASH_BUF.with(|buf_cell| -> Result<()> {
+            let mut buf = buf_cell.borrow_mut();
+            let cap = 4 * 1024 * 1024;
+            if buf.len() < cap {
+                buf.resize(cap, 0);
             }
-            h.update(&buf[..n]);
-        }
+            loop {
+                let n = f.read(&mut buf[..cap])?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(())
+        })?;
     }
     Ok(h.finalize().to_hex().to_string())
 }

@@ -76,6 +76,15 @@ impl WireCounters {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct MockObjMeta {
+    etag: String,
+    storage_class: Option<String>,
+    meta_sha256: Option<String>,
+}
+
+type MockMetaMap = Arc<StdMutex<HashMap<String, MockObjMeta>>>;
+
 pub struct S3MockServer {
     pub port: u16,
     pub counters: Arc<WireCounters>,
@@ -94,7 +103,7 @@ impl S3MockServer {
 
         let store_arc = Arc::new(store_dir);
         let cnt_arc = counters.clone();
-        let etags: Arc<StdMutex<HashMap<String, String>>> = Arc::new(StdMutex::new(HashMap::new()));
+        let meta_map: MockMetaMap = Arc::new(StdMutex::new(HashMap::new()));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -104,9 +113,9 @@ impl S3MockServer {
                         let _ = stream.set_nodelay(true);
                         let st = store_arc.clone();
                         let cn = cnt_arc.clone();
-                        let et = etags.clone();
+                        let mm = meta_map.clone();
                         tokio::spawn(async move {
-                            let _ = handle_conn(stream, st, cn, et).await;
+                            let _ = handle_conn(stream, st, cn, mm).await;
                         });
                     }
                 }
@@ -431,7 +440,7 @@ async fn handle_conn(
     stream: TcpStream,
     store_dir: Arc<PathBuf>,
     counters: Arc<WireCounters>,
-    etags: Arc<StdMutex<HashMap<String, String>>>,
+    meta_map: MockMetaMap,
 ) -> Result<()> {
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(64 << 10, read_half);
@@ -489,7 +498,7 @@ async fn handle_conn(
         let key = percent_decode(key_raw);
 
         let (status, reason, resp_headers, content_len, resp_body, send_body) =
-            dispatch(&store_dir, &etags, &method, &bucket, &key, &query, &headers, body).await;
+            dispatch(&store_dir, &meta_map, &method, &bucket, &key, &query, &headers, body).await;
 
         let rx_len = if send_body { resp_body.len() as u64 } else { 0 };
         counters.record(&method, tx_len, rx_len);
@@ -514,7 +523,7 @@ async fn handle_conn(
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     store_dir: &Arc<PathBuf>,
-    etags: &Arc<StdMutex<HashMap<String, String>>>,
+    meta_map: &MockMetaMap,
     method: &str,
     bucket: &str,
     key: &str,
@@ -548,6 +557,9 @@ async fn dispatch(
                         let k = &after[..e];
                         if let Some(p) = safe_join(&bucket_dir, k) {
                             let _ = fs::remove_file(p);
+                        }
+                        if let Ok(mut g) = meta_map.lock() {
+                            g.remove(&format!("{bucket}/{k}"));
                         }
                         deleted_xml.push_str(&format!(
                             "<Deleted><Key>{}</Key></Deleted>",
@@ -625,16 +637,24 @@ async fn dispatch(
                 }
                 for (k, sz, mt) in page {
                     let cache_k = format!("{bucket}/{k}");
-                    let et = etags
+                    let (et, sc) = meta_map
                         .lock()
                         .ok()
-                        .and_then(|g| g.get(&cache_k).cloned())
-                        .unwrap_or_else(|| etag_for_meta(sz, mt));
+                        .and_then(|g| {
+                            g.get(&cache_k).map(|m| {
+                                (
+                                    m.etag.clone(),
+                                    m.storage_class.clone().unwrap_or_else(|| "STANDARD".into()),
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| (etag_for_meta(sz, mt), "STANDARD".into()));
                     xml.push_str(&format!(
-                        "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                        "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>{}</StorageClass></Contents>",
                         xml_escape(&k),
                         xml_escape(&et),
-                        sz
+                        sz,
+                        xml_escape(&sc)
                     ));
                 }
                 xml.push_str("</ListBucketResult>");
@@ -663,6 +683,16 @@ async fn dispatch(
             let uid = Uuid::new_v4().simple().to_string();
             let udir = store_dir.join(".uploads").join(&uid);
             let _ = fs::create_dir_all(&udir);
+            if let Ok(mut g) = meta_map.lock() {
+                g.insert(
+                    format!("__upload__/{uid}"),
+                    MockObjMeta {
+                        etag: String::new(),
+                        storage_class: headers.get("x-amz-storage-class").cloned(),
+                        meta_sha256: headers.get("x-amz-meta-sha256").cloned(),
+                    },
+                );
+            }
             let xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
                 xml_escape(bucket),
@@ -704,8 +734,12 @@ async fn dispatch(
         "POST" if query.contains_key("uploadId") => {
             let uid = query.get("uploadId").cloned().unwrap_or_default();
             let udir = store_dir.join(".uploads").join(&uid);
+            let if_none_match = headers
+                .get("if-none-match")
+                .map(|v| v.trim() == "*")
+                .unwrap_or(false);
             let op = obj_path.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<String> {
+            let res = tokio::task::spawn_blocking(move || -> std::result::Result<String, std::io::Error> {
                 if let Some(parent) = op.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -724,15 +758,35 @@ async fn dispatch(
                     out.write_all(&data)?;
                 }
                 out.flush()?;
-                fs::rename(&tmp, &op)?;
+                if if_none_match {
+                    match fs::hard_link(&tmp, &op) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    fs::rename(&tmp, &op)?;
+                }
                 let _ = fs::remove_dir_all(&udir);
                 Ok(format!("\"{}-{}\"", &hasher.finalize().to_hex()[..32], parts.len()))
             })
             .await;
             match res {
                 Ok(Ok(et)) => {
-                    if let Ok(mut g) = etags.lock() {
-                        g.insert(format!("{bucket}/{key}"), et.clone());
+                    if let Ok(mut g) = meta_map.lock() {
+                        let up_meta = g.remove(&format!("__upload__/{uid}")).unwrap_or_default();
+                        g.insert(
+                            format!("{bucket}/{key}"),
+                            MockObjMeta {
+                                etag: et.clone(),
+                                storage_class: up_meta.storage_class,
+                                meta_sha256: up_meta.meta_sha256,
+                            },
+                        );
                     }
                     let xml = format!(
                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
@@ -746,6 +800,18 @@ async fn dispatch(
                         200,
                         "OK",
                         vec![("Content-Type", "application/xml".into()), ("ETag", et)],
+                        bl,
+                        b,
+                        true,
+                    )
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let b = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>".to_vec();
+                    let bl = b.len() as u64;
+                    (
+                        412,
+                        "Precondition Failed",
+                        vec![("Content-Type", "application/xml".into())],
                         bl,
                         b,
                         true,
@@ -776,24 +842,60 @@ async fn dispatch(
             if let Some(cs) = headers.get("x-amz-checksum-sha256") {
                 rh.push(("x-amz-checksum-sha256", cs.clone()));
             }
+            let if_none_match = headers
+                .get("if-none-match")
+                .map(|v| v.trim() == "*")
+                .unwrap_or(false);
             let op = obj_path.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<()> {
+            let res = tokio::task::spawn_blocking(move || -> std::result::Result<(), std::io::Error> {
                 if let Some(parent) = op.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let tmp = op.with_file_name(format!(".s3tmp.{}", Uuid::new_v4().simple()));
                 fs::write(&tmp, &body)?;
-                fs::rename(&tmp, &op)?;
+                if if_none_match {
+                    match fs::hard_link(&tmp, &op) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    fs::rename(&tmp, &op)?;
+                }
                 Ok(())
             })
             .await;
-            if matches!(res, Ok(Ok(()))) {
-                if let Ok(mut g) = etags.lock() {
-                    g.insert(format!("{bucket}/{key}"), et);
+            match res {
+                Ok(Ok(())) => {
+                    if let Ok(mut g) = meta_map.lock() {
+                        g.insert(
+                            format!("{bucket}/{key}"),
+                            MockObjMeta {
+                                etag: et,
+                                storage_class: headers.get("x-amz-storage-class").cloned(),
+                                meta_sha256: headers.get("x-amz-meta-sha256").cloned(),
+                            },
+                        );
+                    }
+                    (200, "OK", rh, 0, Vec::new(), false)
                 }
-                (200, "OK", rh, 0, Vec::new(), false)
-            } else {
-                (500, "Internal Server Error", Vec::new(), 0, Vec::new(), false)
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let b = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>".to_vec();
+                    let bl = b.len() as u64;
+                    (
+                        412,
+                        "Precondition Failed",
+                        vec![("Content-Type", "application/xml".into())],
+                        bl,
+                        b,
+                        true,
+                    )
+                }
+                _ => (500, "Internal Server Error", Vec::new(), 0, Vec::new(), false),
             }
         }
         "HEAD" => match fs::symlink_metadata(&obj_path) {
@@ -813,17 +915,27 @@ async fn dispatch(
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as i64)
                     .unwrap_or(0);
-                let et = etags
+                let cached = meta_map
                     .lock()
                     .ok()
-                    .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned())
+                    .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned());
+                let et = cached
+                    .as_ref()
+                    .map(|m| m.etag.clone())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| etag_for_meta(sz, mt));
-                let rh = vec![
+                let mut rh = vec![
                     ("ETag", et),
                     ("Accept-Ranges", "bytes".into()),
                     ("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT".into()),
                     ("Content-Type", "application/octet-stream".into()),
                 ];
+                if let Some(sc) = cached.as_ref().and_then(|m| m.storage_class.clone()) {
+                    rh.push(("x-amz-storage-class", sc));
+                }
+                if let Some(sha) = cached.as_ref().and_then(|m| m.meta_sha256.clone()) {
+                    rh.push(("x-amz-meta-sha256", sha));
+                }
                 (200, "OK", rh, sz, Vec::new(), false)
             }
             _ => (
@@ -869,33 +981,50 @@ async fn dispatch(
             match res {
                 Ok(Ok(Some((total, mt, Some((start, end)), data)))) => {
                     let dl = data.len() as u64;
-                    let et = etags
+                    let cached = meta_map
                         .lock()
                         .ok()
-                        .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned())
+                        .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned());
+                    let et = cached
+                        .as_ref()
+                        .map(|m| m.etag.clone())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| etag_for_meta(total, mt));
-                    let rh = vec![
+                    let mut rh = vec![
                         ("ETag", et),
                         ("Accept-Ranges", "bytes".into()),
                         ("Content-Range", format!("bytes {start}-{end}/{total}")),
                         ("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT".into()),
                         ("Content-Type", "application/octet-stream".into()),
                     ];
+                    if let Some(sc) = cached.as_ref().and_then(|m| m.storage_class.clone()) {
+                        rh.push(("x-amz-storage-class", sc));
+                    }
                     (206, "Partial Content", rh, dl, data, true)
                 }
                 Ok(Ok(Some((total, mt, None, data)))) => {
                     let dl = data.len() as u64;
-                    let et = etags
+                    let cached = meta_map
                         .lock()
                         .ok()
-                        .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned())
+                        .and_then(|g| g.get(&format!("{bucket}/{key}")).cloned());
+                    let et = cached
+                        .as_ref()
+                        .map(|m| m.etag.clone())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| etag_for_meta(total, mt));
-                    let rh = vec![
+                    let mut rh = vec![
                         ("ETag", et),
                         ("Accept-Ranges", "bytes".into()),
                         ("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT".into()),
                         ("Content-Type", "application/octet-stream".into()),
                     ];
+                    if let Some(sc) = cached.as_ref().and_then(|m| m.storage_class.clone()) {
+                        rh.push(("x-amz-storage-class", sc));
+                    }
+                    if let Some(sha) = cached.as_ref().and_then(|m| m.meta_sha256.clone()) {
+                        rh.push(("x-amz-meta-sha256", sha));
+                    }
                     (200, "OK", rh, dl, data, true)
                 }
                 _ => {
@@ -915,8 +1044,14 @@ async fn dispatch(
         "DELETE" => {
             if let Some(uid) = query.get("uploadId") {
                 let _ = fs::remove_dir_all(store_dir.join(".uploads").join(uid));
+                if let Ok(mut g) = meta_map.lock() {
+                    g.remove(&format!("__upload__/{uid}"));
+                }
             } else {
                 let _ = fs::remove_file(&obj_path);
+                if let Ok(mut g) = meta_map.lock() {
+                    g.remove(&format!("{bucket}/{key}"));
+                }
             }
             (204, "No Content", Vec::new(), 0, Vec::new(), false)
         }

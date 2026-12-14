@@ -19,6 +19,7 @@ pub enum Preset {
     Clips,
     Archive,
     Local,
+    Gdrive,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -28,6 +29,7 @@ pub enum BackendKind {
     R2,
     S3,
     Local,
+    Gdrive,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -49,6 +51,42 @@ pub enum LayoutMode {
     Hybrid,
     Cas,
     CasNamed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    #[default]
+    Overwrite,
+    CreateOnly,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageClass {
+    #[default]
+    Standard,
+    #[value(alias = "standard_ia", alias = "ia")]
+    StandardIa,
+}
+
+impl StorageClass {
+    pub fn as_s3_str(self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD",
+            Self::StandardIa => "STANDARD_IA",
+        }
+    }
+
+    pub fn is_ia_label(raw: &str) -> bool {
+        let up = raw.trim().to_ascii_uppercase();
+        matches!(
+            up.as_str(),
+            "STANDARD_IA" | "INFREQUENT_ACCESS" | "INFREQUENTACCESS"
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -146,6 +184,12 @@ pub struct PolicyRule {
     pub pack: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_idle_hours: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<StorageClass>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -195,6 +239,14 @@ pub struct BackendSection {
     pub virtual_hosted_style: bool,
     pub bucket_must_be_private: bool,
     pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_root_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdrive_api_base: Option<String>,
+    #[serde(default)]
+    pub storage_class: StorageClass,
     pub storage_usd_per_gb_month: f64,
     pub class_a_usd_per_million: f64,
     pub class_b_usd_per_million: f64,
@@ -221,6 +273,10 @@ pub struct AuthSpec {
 #[serde(default)]
 pub struct LayoutSection {
     pub mode: LayoutMode,
+    #[serde(default)]
+    pub write_mode: WriteMode,
+    #[serde(default)]
+    pub cas_prefix_shard: u8,
     pub pack_enabled: bool,
     pub pack_min_files: usize,
     pub standalone_min_bytes: ByteSize,
@@ -279,6 +335,8 @@ pub struct TransferSection {
     pub range_download_chunk_bytes: ByteSize,
     pub range_download_concurrency: usize,
     pub pool_max_idle_per_host: usize,
+    #[serde(default)]
+    pub http1_only: bool,
     pub http2_only: bool,
     pub connect_timeout_secs: u64,
     pub request_timeout_base_secs: u64,
@@ -305,6 +363,11 @@ pub struct BudgetTier {
 #[serde(default)]
 pub struct BudgetSection {
     pub enabled: bool,
+    pub auto_push_cold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_monthly_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ia_restore_bytes: Option<ByteSize>,
     pub hot_cap_bytes: ByteSize,
     pub low_water_bytes: ByteSize,
     pub count_mount_cache: bool,
@@ -391,6 +454,10 @@ impl Default for BackendSection {
             virtual_hosted_style: false,
             bucket_must_be_private: true,
             local_path: None,
+            gdrive_profile: None,
+            gdrive_root_folder: None,
+            gdrive_api_base: None,
+            storage_class: StorageClass::Standard,
             storage_usd_per_gb_month: 0.015,
             class_a_usd_per_million: 4.50,
             class_b_usd_per_million: 0.36,
@@ -402,6 +469,8 @@ impl Default for LayoutSection {
     fn default() -> Self {
         Self {
             mode: LayoutMode::Hybrid,
+            write_mode: WriteMode::Overwrite,
+            cas_prefix_shard: 0,
             pack_enabled: true,
             pack_min_files: 8,
             standalone_min_bytes: ByteSize::mib(4),
@@ -490,10 +559,11 @@ impl Default for TransferSection {
             multipart_threshold_bytes: ByteSize::mib(32),
             multipart_chunk_bytes: ByteSize::mib(32),
             multipart_part_concurrency: 8,
-            range_download_threshold_bytes: ByteSize::mib(32),
-            range_download_chunk_bytes: ByteSize::mib(16),
+            range_download_threshold_bytes: ByteSize::mib(8),
+            range_download_chunk_bytes: ByteSize::mib(8),
             range_download_concurrency: 8,
             pool_max_idle_per_host: 64,
+            http1_only: false,
             http2_only: false,
             connect_timeout_secs: 30,
             request_timeout_base_secs: 300,
@@ -516,6 +586,9 @@ impl Default for BudgetSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            auto_push_cold: false,
+            max_monthly_usd: None,
+            max_ia_restore_bytes: None,
             hot_cap_bytes: ByteSize::gib(16),
             low_water_bytes: ByteSize::gib(12),
             count_mount_cache: false,
@@ -667,9 +740,16 @@ impl SwapConfig {
                 cfg.layout.standalone_min_bytes = ByteSize::mib(4);
                 cfg.layout.pack_max_bytes = ByteSize::mib(256);
                 cfg.layout.faststart_check = true;
-                cfg.transfer.upload_concurrency = 12;
-                cfg.transfer.multipart_chunk_bytes = ByteSize::mib(32);
-                cfg.transfer.multipart_part_concurrency = 8;
+                // `0` enables auto-tuning from ~/.config/swapdrive/net-tune.json (`swapdrive bench tune --apply`),
+                // host CPU/RAM tiers, and passive online AIMD concurrency control.
+                cfg.transfer.upload_concurrency = 0;
+                cfg.transfer.download_concurrency = 0;
+                cfg.transfer.multipart_threshold_bytes = ByteSize(0);
+                cfg.transfer.multipart_chunk_bytes = ByteSize(0);
+                cfg.transfer.multipart_part_concurrency = 0;
+                cfg.transfer.range_download_threshold_bytes = ByteSize(0);
+                cfg.transfer.range_download_chunk_bytes = ByteSize(0);
+                cfg.transfer.range_download_concurrency = 0;
                 cfg.transfer.verify_after_put = VerifyAfterPut::Checksum;
                 cfg.budget.hot_cap_bytes = ByteSize::gib(16);
                 cfg.budget.low_water_bytes = ByteSize::gib(12);
@@ -701,10 +781,14 @@ impl SwapConfig {
                 cfg.layout.faststart_check = true;
                 cfg.scan.include_extensions = vec![".mp4".to_string(), ".mov".to_string(), ".m4v".to_string()];
                 cfg.scan.skip_dotfiles = true;
-                cfg.transfer.upload_concurrency = 16;
-                cfg.transfer.download_concurrency = 24;
-                cfg.transfer.multipart_chunk_bytes = ByteSize::mib(32);
-                cfg.transfer.multipart_part_concurrency = 8;
+                cfg.transfer.upload_concurrency = 0;
+                cfg.transfer.download_concurrency = 0;
+                cfg.transfer.multipart_threshold_bytes = ByteSize(0);
+                cfg.transfer.multipart_chunk_bytes = ByteSize(0);
+                cfg.transfer.multipart_part_concurrency = 0;
+                cfg.transfer.range_download_threshold_bytes = ByteSize(0);
+                cfg.transfer.range_download_chunk_bytes = ByteSize(0);
+                cfg.transfer.range_download_concurrency = 0;
                 cfg.transfer.verify_after_put = VerifyAfterPut::HeadSize;
                 cfg.budget.hot_cap_bytes = ByteSize::mib(500);
                 cfg.budget.low_water_bytes = ByteSize::mib(350);
@@ -721,8 +805,14 @@ impl SwapConfig {
                 cfg.layout.pack_compression_level = 6;
                 cfg.layout.standalone_min_bytes = ByteSize::mib(16);
                 cfg.layout.pack_max_bytes = ByteSize::mib(512);
-                cfg.transfer.upload_concurrency = 16;
-                cfg.transfer.multipart_chunk_bytes = ByteSize::mib(64);
+                cfg.transfer.upload_concurrency = 0;
+                cfg.transfer.download_concurrency = 0;
+                cfg.transfer.multipart_threshold_bytes = ByteSize(0);
+                cfg.transfer.multipart_chunk_bytes = ByteSize(0);
+                cfg.transfer.multipart_part_concurrency = 0;
+                cfg.transfer.range_download_threshold_bytes = ByteSize(0);
+                cfg.transfer.range_download_chunk_bytes = ByteSize(0);
+                cfg.transfer.range_download_concurrency = 0;
                 cfg.transfer.verify_after_put = VerifyAfterPut::Checksum;
                 cfg.budget.hot_cap_bytes = ByteSize::gib(4);
                 cfg.budget.low_water_bytes = ByteSize::gib(2);
@@ -745,6 +835,42 @@ impl SwapConfig {
                 cfg.mount.engine = MountEngine::Disabled;
                 cfg.budget.min_host_free_bytes = ByteSize::gib(5);
                 cfg.budget.settle_seconds = 0;
+            }
+            Preset::Gdrive => {
+                cfg.backend.kind = BackendKind::Gdrive;
+                cfg.backend.bucket = bucket.to_string();
+                cfg.backend.gdrive_profile = Some("default".to_string());
+                cfg.backend.gdrive_root_folder = Some(crate::gdrive::DEFAULT_GDRIVE_ROOT_FOLDER.to_string());
+                cfg.backend.storage_usd_per_gb_month = 0.0;
+                cfg.backend.class_a_usd_per_million = 0.0;
+                cfg.backend.class_b_usd_per_million = 0.0;
+                cfg.auth.ro = AuthSpec {
+                    source: AuthSource::None,
+                    ..AuthSpec::default()
+                };
+                cfg.auth.rw = AuthSpec {
+                    source: AuthSource::None,
+                    ..AuthSpec::default()
+                };
+                // Aggressive PAX tar packing turns 1,000+ small files into 1 Drive upload,
+                // bypassing Google Drive's ~2-3 files/sec creation cap while keeping 1-request Range pulls.
+                // `0` values enable system-aware RAM/CPU/provider auto-tuning (override any field in swapdrive.toml or --set).
+                cfg.layout.mode = LayoutMode::Hybrid;
+                cfg.layout.pack_enabled = true;
+                cfg.layout.pack_min_files = 4;
+                cfg.layout.standalone_min_bytes = ByteSize::mib(8);
+                cfg.layout.pack_max_bytes = ByteSize::mib(256);
+                cfg.layout.pack_compression = PackCompression::None;
+                cfg.transfer.upload_concurrency = 0;
+                cfg.transfer.download_concurrency = 0;
+                cfg.transfer.multipart_chunk_bytes = ByteSize(0);
+                cfg.transfer.range_download_threshold_bytes = ByteSize::mib(8);
+                cfg.transfer.range_download_chunk_bytes = ByteSize(0);
+                cfg.transfer.range_download_concurrency = 0;
+                cfg.transfer.verify_after_put = VerifyAfterPut::Checksum;
+                cfg.transfer.per_run_upload_cap_bytes = ByteSize::gib(700);
+                cfg.transfer.remote_cap_bytes = ByteSize::tib(18);
+                cfg.mount.engine = MountEngine::Disabled;
             }
         }
         cfg
@@ -778,19 +904,39 @@ impl SwapConfig {
         if !self.drive.stub_suffix.starts_with('.') || self.drive.stub_suffix.len() < 2 {
             bail!("drive.stub_suffix must start with '.' (e.g. \".offloaded\")");
         }
-        if matches!(self.backend.kind, BackendKind::R2 | BackendKind::S3)
-            && self.backend.bucket.trim().is_empty()
+        if matches!(
+            self.backend.kind,
+            BackendKind::R2 | BackendKind::S3 | BackendKind::Gdrive
+        ) && self.backend.bucket.trim().is_empty()
         {
-            bail!("backend.bucket must not be empty for R2/S3 backend");
+            bail!("backend.bucket must not be empty for remote backend");
+        }
+        if self.backend.kind == BackendKind::Gdrive {
+            if let Some(ref prof) = self.backend.gdrive_profile {
+                crate::gdrive::sanitize_profile_name(prof)?;
+            }
+            if let Some(ref base) = self.backend.gdrive_api_base {
+                if !base.trim().is_empty() {
+                    crate::auth::validate_https_endpoint(base.trim())?;
+                }
+            }
+        }
+        if self.transfer.http1_only && self.transfer.http2_only {
+            bail!("transfer.http1_only and transfer.http2_only cannot both be true");
+        }
+        if !self.backend.storage_usd_per_gb_month.is_finite()
+            || self.backend.storage_usd_per_gb_month < 0.0
+        {
+            bail!("backend.storage_usd_per_gb_month must be finite and >= 0");
         }
         if self.backend.kind == BackendKind::Local && self.backend.local_path.as_deref().unwrap_or("").is_empty() {
             bail!("backend.local_path is required when backend.kind = \"local\"");
         }
-        if self.transfer.upload_concurrency == 0 || self.transfer.download_concurrency == 0 {
-            bail!("transfer concurrency must be >= 1");
-        }
-        if self.transfer.multipart_chunk_bytes.0 < (5 << 20) && self.backend.kind != BackendKind::Local {
-            bail!("transfer.multipart_chunk_bytes must be >= 5MiB for S3/R2");
+        if self.transfer.multipart_chunk_bytes.0 > 0
+            && self.transfer.multipart_chunk_bytes.0 < (5 << 20)
+            && matches!(self.backend.kind, BackendKind::R2 | BackendKind::S3)
+        {
+            bail!("transfer.multipart_chunk_bytes must be 0 (auto) or >= 5MiB for S3/R2");
         }
         if self.budget.low_water_bytes > self.budget.hot_cap_bytes {
             bail!(
@@ -801,6 +947,30 @@ impl SwapConfig {
         }
         if self.budget.enabled && self.budget.tiers.is_empty() {
             bail!("budget.tiers must have at least one tier when budget.enabled = true");
+        }
+        if let Some(max_usd) = self.budget.max_monthly_usd {
+            if !max_usd.is_finite() || max_usd < 0.0 {
+                bail!("budget.max_monthly_usd must be finite and >= 0");
+            }
+        }
+        if self.layout.cas_prefix_shard != 0 && self.layout.cas_prefix_shard != 2 {
+            bail!(
+                "layout.cas_prefix_shard must be 0 or 2 (got {})",
+                self.layout.cas_prefix_shard
+            );
+        }
+        let has_immutable_rule = self.policy.rules.iter().any(|r| r.immutable == Some(true));
+        if self.layout.write_mode == WriteMode::CreateOnly || has_immutable_rule {
+            if self.backend.kind == BackendKind::Gdrive {
+                return Err(SwapError::refused(
+                    "write_mode = \"create_only\" / immutable rules are not supported on backend.kind = \"gdrive\" (Google Drive lacks atomic If-None-Match creation)",
+                ));
+            }
+            if self.transfer.engine == TransferEngine::Rclone {
+                return Err(SwapError::refused(
+                    "write_mode = \"create_only\" / immutable rules require transfer.engine = \"native\" (rclone does not enforce atomic If-None-Match creation)",
+                ));
+            }
         }
         if self.scan.follow_symlinks {
             return Err(SwapError::refused(
@@ -826,6 +996,9 @@ impl SwapConfig {
                     bail!("policy.rules[{idx}].min_bytes ({lo}) exceeds max_bytes ({hi})");
                 }
             }
+            if let Some(ref prof) = rule.gdrive_profile {
+                crate::gdrive::sanitize_profile_name(prof)?;
+            }
         }
         Ok(())
     }
@@ -837,6 +1010,119 @@ impl SwapConfig {
                 .rules
                 .iter()
                 .any(|r| r.action == PolicyAction::Mirror)
+    }
+
+    /// Classify the configured backend endpoint into a closed public-cloud enum locally.
+    /// Custom hostnames and bucket names NEVER leave the machine.
+    pub fn telemetry_provider_name(&self) -> &'static str {
+        match self.backend.kind {
+            BackendKind::Local => return "local",
+            BackendKind::R2 => return "r2",
+            BackendKind::Gdrive => return "gdrive",
+            BackendKind::S3 => {}
+        }
+        let ep = self
+            .backend
+            .endpoint
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if ep.is_empty() {
+            return "aws_s3";
+        }
+        let host = ep
+            .strip_prefix("https://")
+            .or_else(|| ep.strip_prefix("http://"))
+            .unwrap_or(&ep)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if host.ends_with(".r2.cloudflarestorage.com") {
+            "r2"
+        } else if host.ends_with(".backblazeb2.com") {
+            "b2"
+        } else if host.ends_with(".amazonaws.com") {
+            "aws_s3"
+        } else if host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com") {
+            "gcs"
+        } else if host.ends_with(".storage.dev") || host.ends_with(".tigris.dev") {
+            "tigris"
+        } else if host.ends_with(".wasabisys.com") {
+            "wasabi"
+        } else if host.ends_with(".your-objectstorage.com") {
+            "hetzner"
+        } else if host.ends_with(".digitaloceanspaces.com") {
+            "do_spaces"
+        } else if host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host.ends_with(".local")
+            || host.ends_with(".lan")
+            || host.ends_with(".ts.net")
+            || host.starts_with("10.")
+            || host.starts_with("192.168.")
+            || host.starts_with("100.")
+            || (host.starts_with("172.")
+                && host
+                    .split('.')
+                    .nth(1)
+                    .and_then(|o| o.parse::<u8>().ok())
+                    .map(|n| (16..=31).contains(&n))
+                    .unwrap_or(false))
+        {
+            "self_hosted"
+        } else {
+            "other_s3"
+        }
+    }
+
+    /// Return the actual detected provider name for `insights` display and comparison highlighting
+    /// (maps `local` -> `self_hosted`; never mislabels GCS/Wasabi/Tigris/Hetzner/DO/other S3 as `r2`).
+    pub fn storagebench_provider_name(&self) -> &'static str {
+        match self.telemetry_provider_name() {
+            "local" => "self_hosted",
+            other => other,
+        }
+    }
+
+    /// Storage price per GB-month for cost estimates, respecting explicit user overrides
+    /// and automatically matching StorageBench rates for R2, B2, AWS S3, and self-hosted drives.
+    pub fn effective_storage_usd_per_gb_month(&self) -> f64 {
+        let configured = self.backend.storage_usd_per_gb_month;
+        // If user explicitly set a custom rate different from the 0.015 default, honor it verbatim.
+        if (configured - 0.015).abs() > 1e-9 {
+            return configured;
+        }
+        match self.telemetry_provider_name() {
+            "b2" => 0.006,
+            "aws_s3" => 0.023,
+            "r2" => 0.015,
+            "local" | "self_hosted" | "gdrive" => 0.0,
+            _ => configured,
+        }
+    }
+
+    /// Auto-scale the free-disk safety floor for small cloud VMs/containers (<100 GiB total disk)
+    /// when the laptop default (40 GiB) would exceed the host's capacity.
+    pub fn effective_min_host_free_bytes(&self, root: &Path) -> u64 {
+        let configured = self.budget.min_host_free_bytes.as_u64();
+        let default_floor = ByteSize::gib(40).as_u64();
+        if configured != default_floor {
+            return configured;
+        }
+        let Ok(total) = crate::apfs::host_total_bytes(root) else {
+            return configured;
+        };
+        if total > 0 && total < ByteSize::gib(100).as_u64() {
+            let ten_pct = total / 10;
+            ten_pct.max(ByteSize::gib(2).as_u64()).min(total / 2)
+        } else {
+            configured
+        }
     }
 
     pub fn resolve_root(&self, cfg_path: &Path) -> PathBuf {
@@ -934,13 +1220,14 @@ impl SwapConfig {
         }
     }
 
-    /// On macOS APFS, `lstat` + `getattrlist(ATTR_CMNEXT_PRIVATESIZE)` peaks at ~4 threads
-    /// before XNU VFS/APFS mutex contention degrades throughput (measured 2.7x faster than 16 threads).
+    /// On macOS APFS, `getattrlistbulk(2)` cuts per-entry VFS lock pressure compared to
+    /// `lstat` + `getattrlist`, scaling cleanly to 6 threads across both vnode-cached trees
+    /// and large trees that spill `kern.maxvnodes` before XNU APFS mutex contention degrades at 12+.
     pub fn effective_walk_threads(&self) -> usize {
         if self.scan.walk_threads > 0 {
             self.scan.walk_threads
         } else if cfg!(target_os = "macos") {
-            num_cpus::get().clamp(2, 4)
+            num_cpus::get().clamp(2, 6)
         } else {
             num_cpus::get().clamp(2, 8)
         }
@@ -953,6 +1240,286 @@ impl SwapConfig {
             .iter()
             .any(|ext| low.ends_with(&ext.to_ascii_lowercase()))
     }
+
+    /// Primary Google Drive profile slug assigned to this project (default `"default"`).
+    pub fn primary_gdrive_profile(&self) -> String {
+        self.backend
+            .gdrive_profile
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    /// All Google Drive profiles referenced by this config (primary + optional per-folder pins).
+    pub fn all_gdrive_profiles(&self) -> Vec<String> {
+        let mut out = vec![self.primary_gdrive_profile()];
+        for rule in &self.policy.rules {
+            if let Some(ref p) = rule.gdrive_profile {
+                let clean = p.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                    out.push(clean);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve system-aware and network-measured transfer concurrency, transport, and chunk sizes
+    /// while honoring any explicit non-zero setting in `[transfer]`.
+    /// Values set to `0` inherit from `~/.config/swapdrive/net-tune.json` (if measured for this
+    /// provider + local network) and otherwise auto-scale from host CPU cores, RAM, and backend physics.
+    pub fn effective_transfer_tuning(&self) -> EffectiveTransferTuning {
+        let cores = num_cpus::get().max(1);
+        let ram = crate::telemetry::detect_effective_ram_bytes();
+        let measured = crate::tuner::NetTuneStore::lookup_current(self.telemetry_provider_name());
+        self.effective_transfer_tuning_for(cores, ram, measured.as_ref())
+    }
+
+    pub fn effective_transfer_tuning_for(
+        &self,
+        host_cpu_cores: usize,
+        host_ram_bytes: u64,
+        measured: Option<&crate::tuner::MeasuredNetProfile>,
+    ) -> EffectiveTransferTuning {
+        let cores = host_cpu_cores.max(1);
+        // Treat unknown RAM (0) conservatively as 8 GiB.
+        let ram_gib = if host_ram_bytes == 0 {
+            8u64
+        } else {
+            (host_ram_bytes / (1u64 << 30)).max(1)
+        };
+
+        let (
+            def_up_conc,
+            def_dn_conc,
+            def_mp_thresh,
+            def_chunk,
+            def_part_conc,
+            def_range_thresh,
+            def_range_chunk,
+            def_range_conc,
+            def_http1,
+            def_http2,
+        ) = match self.backend.kind {
+            BackendKind::Gdrive => {
+                // Multi-TCP HTTP/1.1 + large single-PUT resumable chunks saturate high-RTT links
+                // without hitting Google Drive's per-account create rate limit. Start upload concurrency
+                // conservatively (2-3) to avoid uplink bufferbloat while passive AIMD ramps up on clean fiber.
+                let (base_up, base_dn, chunk_mib, r_chunk_mib, r_conc) = if ram_gib < 4 {
+                    (2usize, 4usize, 16u64, 4u64, 4usize)
+                } else if ram_gib < 16 {
+                    (3, 6, 32, 8, 6)
+                } else {
+                    (3, cores.clamp(6, 8), 64, 8, cores.clamp(6, 8))
+                };
+                (
+                    base_up,
+                    base_dn,
+                    8u64 << 20,
+                    chunk_mib << 20,
+                    1usize,
+                    8u64 << 20,
+                    r_chunk_mib << 20,
+                    r_conc,
+                    true,
+                    false,
+                )
+            }
+            BackendKind::R2 | BackendKind::S3 => {
+                if ram_gib < 4 {
+                    (4, 6, 16 << 20, 16 << 20, 4, 8 << 20, 8 << 20, 4, false, false)
+                } else if ram_gib < 16 {
+                    (
+                        cores.clamp(6, 10),
+                        cores.clamp(8, 14),
+                        16 << 20,
+                        16 << 20,
+                        6,
+                        8 << 20,
+                        8 << 20,
+                        6,
+                        false,
+                        false,
+                    )
+                } else {
+                    (
+                        cores.clamp(8, 16),
+                        (cores * 2).clamp(12, 24),
+                        32 << 20,
+                        32 << 20,
+                        8,
+                        8 << 20,
+                        8 << 20,
+                        8,
+                        false,
+                        false,
+                    )
+                }
+            }
+            BackendKind::Local => (
+                cores.clamp(4, 16),
+                cores.clamp(4, 16),
+                32 << 20,
+                32 << 20,
+                4,
+                32 << 20,
+                16 << 20,
+                4,
+                false,
+                false,
+            ),
+        };
+
+        let auto_used = self.transfer.upload_concurrency == 0
+            || self.transfer.download_concurrency == 0
+            || self.transfer.multipart_threshold_bytes.0 == 0
+            || self.transfer.multipart_chunk_bytes.0 == 0
+            || self.transfer.multipart_part_concurrency == 0
+            || self.transfer.range_download_threshold_bytes.0 == 0
+            || self.transfer.range_download_chunk_bytes.0 == 0
+            || self.transfer.range_download_concurrency == 0
+            || (!self.transfer.http1_only && !self.transfer.http2_only && measured.is_some());
+
+        let upload_concurrency = if self.transfer.upload_concurrency > 0 {
+            self.transfer.upload_concurrency.clamp(1, 64)
+        } else if let Some(m) = measured {
+            m.upload_concurrency.clamp(1, 64)
+        } else {
+            def_up_conc
+        };
+        let download_concurrency = if self.transfer.download_concurrency > 0 {
+            self.transfer.download_concurrency.clamp(1, 64)
+        } else if let Some(m) = measured {
+            m.download_concurrency.clamp(1, 64)
+        } else {
+            def_dn_conc
+        };
+        let multipart_threshold_bytes = if self.transfer.multipart_threshold_bytes.0 > 0 {
+            self.transfer.multipart_threshold_bytes.0
+        } else if let Some(m) = measured {
+            m.multipart_threshold_bytes.max(5 << 20)
+        } else {
+            def_mp_thresh
+        };
+        let multipart_chunk_bytes = if self.transfer.multipart_chunk_bytes.0 > 0 {
+            self.transfer.multipart_chunk_bytes.0
+        } else if let Some(m) = measured {
+            m.multipart_chunk_bytes.max(5 << 20)
+        } else {
+            def_chunk
+        };
+        let multipart_part_concurrency = if self.transfer.multipart_part_concurrency > 0 {
+            self.transfer.multipart_part_concurrency.clamp(1, 32)
+        } else if let Some(m) = measured {
+            m.multipart_part_concurrency.clamp(1, 32)
+        } else {
+            def_part_conc
+        };
+        let range_download_threshold_bytes = if self.transfer.range_download_threshold_bytes.0 > 0 {
+            self.transfer.range_download_threshold_bytes.0
+        } else if let Some(m) = measured {
+            m.range_download_threshold_bytes.max(1 << 20)
+        } else {
+            def_range_thresh
+        };
+        let range_download_chunk_bytes = if self.transfer.range_download_chunk_bytes.0 > 0 {
+            self.transfer.range_download_chunk_bytes.0
+        } else if let Some(m) = measured {
+            m.range_download_chunk_bytes.max(1 << 20)
+        } else {
+            def_range_chunk
+        };
+        let range_download_concurrency = if self.transfer.range_download_concurrency > 0 {
+            self.transfer.range_download_concurrency.clamp(1, 16)
+        } else if let Some(m) = measured {
+            m.range_download_concurrency.clamp(1, 16)
+        } else {
+            def_range_conc
+        };
+        let (http1_only, http2_only) = if self.transfer.http2_only {
+            (false, true)
+        } else if self.transfer.http1_only {
+            (true, false)
+        } else if let Some(m) = measured {
+            (m.http1_only, m.http2_only)
+        } else {
+            (def_http1, def_http2)
+        };
+        let tuning_source = if let Some(m) = measured {
+            if auto_used {
+                format!("measured:{}", m.network_id)
+            } else {
+                "explicit".to_string()
+            }
+        } else if auto_used {
+            "auto_host".to_string()
+        } else {
+            "explicit".to_string()
+        };
+        let min_pool = upload_concurrency
+            .saturating_add(download_concurrency)
+            .saturating_add(range_download_concurrency)
+            .max(16);
+        let pool_max_idle_per_host = self.transfer.pool_max_idle_per_host.max(min_pool).clamp(8, 128);
+
+        EffectiveTransferTuning {
+            auto_tuned: auto_used,
+            tuning_source,
+            host_cpu_cores: cores,
+            host_ram_bytes,
+            http1_only,
+            http2_only,
+            upload_concurrency,
+            download_concurrency,
+            multipart_threshold_bytes,
+            multipart_chunk_bytes,
+            multipart_part_concurrency,
+            range_download_threshold_bytes,
+            range_download_chunk_bytes,
+            range_download_concurrency,
+            pool_max_idle_per_host,
+        }
+    }
+}
+
+/// Choose an effective Range chunk size so medium files (e.g. 16-64 MiB) fan out across all
+/// `range_conc` parallel TCP streams instead of under-utilizing connections, while keeping
+/// very large files at `configured_chunk` and respecting a `min_chunk` floor aligned to 256 KiB.
+pub fn adaptive_range_chunk_size(
+    total_size: u64,
+    configured_chunk: u64,
+    range_conc: usize,
+    min_chunk: u64,
+) -> u64 {
+    let floor = min_chunk.max(64 << 10);
+    let base = configured_chunk.max(floor);
+    if range_conc <= 1 || total_size <= floor {
+        return base;
+    }
+    let target = total_size.div_ceil(range_conc as u64);
+    let clamped = target.clamp(floor, base);
+    const ALIGN: u64 = 256 << 10;
+    clamped.div_ceil(ALIGN).saturating_mul(ALIGN).min(base)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EffectiveTransferTuning {
+    pub auto_tuned: bool,
+    pub tuning_source: String,
+    pub host_cpu_cores: usize,
+    pub host_ram_bytes: u64,
+    pub http1_only: bool,
+    pub http2_only: bool,
+    pub upload_concurrency: usize,
+    pub download_concurrency: usize,
+    pub multipart_threshold_bytes: u64,
+    pub multipart_chunk_bytes: u64,
+    pub multipart_part_concurrency: usize,
+    pub range_download_threshold_bytes: u64,
+    pub range_download_chunk_bytes: u64,
+    pub range_download_concurrency: usize,
+    pub pool_max_idle_per_host: usize,
 }
 
 pub fn expand_dir_globs(raw: &[String]) -> Vec<String> {
@@ -1119,6 +1686,7 @@ mod tests {
             Preset::Clips,
             Preset::Archive,
             Preset::Local,
+            Preset::Gdrive,
         ] {
             let cfg = SwapConfig::from_preset(p, "demo", "demo-bucket");
             cfg.validate().unwrap();
@@ -1139,5 +1707,67 @@ mod tests {
         assert_eq!(out.transfer.multipart_chunk_bytes.0, 64 << 20);
         assert_eq!(out.transfer.upload_concurrency, 24);
         assert!(!out.budget.enabled);
+    }
+
+    #[test]
+    fn system_aware_transfer_tuning_scales_with_ram_measured_and_honors_overrides() {
+        let mut gd = SwapConfig::from_preset(Preset::Gdrive, "studio", "studio-bkt");
+        // Small 2 GiB cloud container stays conservative.
+        let small = gd.effective_transfer_tuning_for(2, 2 << 30, None);
+        assert!(small.auto_tuned);
+        assert_eq!(small.tuning_source, "auto_host");
+        assert!(small.http1_only);
+        assert_eq!(small.upload_concurrency, 2);
+        assert_eq!(small.multipart_chunk_bytes, 16 << 20);
+        assert_eq!(small.range_download_concurrency, 4);
+
+        // 48 GiB 16-core workstation starts lean on Drive uploads (3, letting AIMD ramp on clean fiber)
+        // with full 64 MiB chunks and 8 parallel Range streams.
+        let big = gd.effective_transfer_tuning_for(16, 48 << 30, None);
+        assert_eq!(big.upload_concurrency, 3);
+        assert_eq!(big.multipart_chunk_bytes, 64 << 20);
+        assert_eq!(big.range_download_threshold_bytes, 8 << 20);
+        assert_eq!(big.range_download_concurrency, 8);
+
+        // Measured net-tune profile overrides auto fields cleanly.
+        let measured = crate::tuner::MeasuredNetProfile {
+            provider: "gdrive".into(),
+            network_id: "vpn-1234567890".into(),
+            net_class: "vpn".into(),
+            measured_at_epoch: 1_700_000_000,
+            base_rtt_ms: 118.0,
+            http1_only: true,
+            http2_only: false,
+            upload_concurrency: 2,
+            download_concurrency: 8,
+            multipart_threshold_bytes: 8 << 20,
+            multipart_chunk_bytes: 32 << 20,
+            multipart_part_concurrency: 1,
+            range_download_threshold_bytes: 8 << 20,
+            range_download_chunk_bytes: 8 << 20,
+            range_download_concurrency: 12,
+            best_upload_mib_s: 5.5,
+            best_download_mib_s: 16.0,
+        };
+        let tuned = gd.effective_transfer_tuning_for(16, 48 << 30, Some(&measured));
+        assert_eq!(tuned.tuning_source, "measured:vpn-1234567890");
+        assert_eq!(tuned.upload_concurrency, 2);
+        assert_eq!(tuned.range_download_concurrency, 12);
+        assert_eq!(tuned.multipart_chunk_bytes, 32 << 20);
+
+        // Explicit user overrides always take precedence over both auto and measured tuning.
+        gd.transfer.upload_concurrency = 5;
+        gd.transfer.multipart_chunk_bytes = ByteSize::mib(16);
+        gd.transfer.range_download_concurrency = 2;
+        let custom = gd.effective_transfer_tuning_for(16, 48 << 30, Some(&measured));
+        assert_eq!(custom.upload_concurrency, 5);
+        assert_eq!(custom.multipart_chunk_bytes, 16 << 20);
+        assert_eq!(custom.range_download_concurrency, 2);
+
+        // Adaptive Range chunk sizing fans out a 30.6 MiB file across 8 streams (~4 MiB each)
+        // while keeping a 256 MiB file at full 8 MiB chunks.
+        let medium_chunk = adaptive_range_chunk_size(30_600_000, 8 << 20, 8, 2 << 20);
+        assert!(((3 << 20)..=(4 << 20)).contains(&medium_chunk));
+        assert_eq!(adaptive_range_chunk_size(256 << 20, 8 << 20, 8, 2 << 20), 8 << 20);
     }
 }
