@@ -3214,6 +3214,26 @@ pub(crate) async fn run_push_inner(
         }
     }
 
+    // Automatic post-push housekeeping under the active write lease:
+    // 1. Compact committed WAL journal pairs once the journal exceeds 4 MiB.
+    // 2. Fold hot catalog staging tables into Split-Layer Merkle + Packed Blob superblocks
+    //    automatically whenever hot row counts cross the threshold, keeping large archives tiny.
+    if let Some(d) = db.take() {
+        let should_compact = d.needs_auto_compact();
+        drop(d);
+        if should_compact {
+            let _ = crate::catalog::compact_state_db_in_dir(&cfg.state_dir_path(root), true);
+        }
+    }
+    let jpath = cfg.journal_file_path(root);
+    if fs::metadata(&jpath).map(|m| m.len()).unwrap_or(0) >= (4 << 20) {
+        let now_ep = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let _ = crate::stub::compact_journal(&jpath, cfg.budget.refetch_hold_hours, now_ep, false);
+    }
+
     Ok(PushReport {
         drive: cfg.drive.name.clone(),
         execute: true,

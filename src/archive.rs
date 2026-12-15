@@ -35,7 +35,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
-pub const MAX_MANIFEST_BYTES: u64 = 64 << 20;
+pub const MAX_MANIFEST_BYTES: u64 = 256 << 20;
+pub const MAX_MANIFEST_DECOMPRESSED_BYTES: u64 = 512 << 20;
 
 #[derive(Clone, Debug, Default)]
 pub struct ManifestOptions {
@@ -844,6 +845,10 @@ struct RawSwapdriveManifest {
     prefix: String,
     #[serde(default)]
     manifest_sha256: Option<String>,
+    #[serde(default)]
+    filtered: bool,
+    #[serde(default)]
+    view_sha256: Option<String>,
     entries: Vec<ManifestEntry>,
 }
 
@@ -856,6 +861,27 @@ struct StrictCachedSwapdriveManifest {
     kind: String,
     prefix: String,
     version: u32,
+}
+
+/// Transparently decompress `.json.zst` manifests (detected via zstd frame magic `28 B5 2F FD`)
+/// with a strict decompressed byte ceiling to prevent zip-bombs while supporting >100k-entry drives.
+fn maybe_decompress_manifest(raw: Vec<u8>, label: &str) -> Result<Vec<u8>> {
+    if raw.len() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD {
+        let mut dec = zstd::stream::Decoder::new(raw.as_slice())
+            .with_context(|| format!("invalid zstd stream in manifest {label}"))?;
+        let mut out = Vec::new();
+        dec.by_ref()
+            .take(MAX_MANIFEST_DECOMPRESSED_BYTES + 1)
+            .read_to_end(&mut out)
+            .with_context(|| format!("failed decompressing zstd manifest {label}"))?;
+        if (out.len() as u64) > MAX_MANIFEST_DECOMPRESSED_BYTES {
+            return Err(SwapError::refused(format!(
+                "decompressed manifest {label} exceeds max limit ({MAX_MANIFEST_DECOMPRESSED_BYTES} B)"
+            )));
+        }
+        return Ok(out);
+    }
+    Ok(raw)
 }
 
 fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
@@ -1113,7 +1139,10 @@ async fn load_and_parse_manifest(
         } else {
             root.join(source)
         };
-        let raw = read_regular_bounded(&path, MAX_MANIFEST_BYTES)?;
+        let raw = maybe_decompress_manifest(
+            read_regular_bounded(&path, MAX_MANIFEST_BYTES)?,
+            &path.display().to_string(),
+        )?;
         return parse_manifest_bytes(&raw, expected_sha256, cfg);
     }
 
@@ -1185,9 +1214,13 @@ async fn load_and_parse_manifest(
     }
 
     let client = RemoteClient::connect_ro(root, cfg)?;
-    let data = client
-        .get_bytes_bounded(source, MAX_MANIFEST_BYTES, None)
-        .await?;
+    let data = maybe_decompress_manifest(
+        client
+            .get_bytes_bounded(source, MAX_MANIFEST_BYTES, None)
+            .await?
+            .to_vec(),
+        source,
+    )?;
     let parsed = parse_manifest_bytes(&data, expected_sha256, cfg)?;
     if parsed.issues.is_empty() {
         let cache_payload = if parsed.kind == "swapdrive_manifest" {
@@ -1232,18 +1265,40 @@ fn parse_manifest_bytes(
                 if !entries.windows(2).all(|w| w[0].path <= w[1].path) {
                     entries.sort_by(|a, b| a.path.cmp(&b.path));
                 }
-                let computed = compute_swapdrive_manifest_sha256(
-                    &fast.drive,
-                    &fast.bucket,
-                    &fast.prefix,
-                    &entries,
-                )?;
+                // Filtered `--prefix` / paged exports embed `filtered: true` + `view_sha256`
+                // alongside the full-drive `manifest_sha256`; verify the view digest directly so
+                // sub-manifests are self-verifiable with `manifest verify` and `pull --manifest`.
+                let (emb_sha, computed) = if fast.filtered {
+                    if let Some(ref vsha) = fast.view_sha256 {
+                        (Some(vsha.clone()), compute_view_sha256(&entries)?)
+                    } else {
+                        (
+                            fast.manifest_sha256,
+                            compute_swapdrive_manifest_sha256(
+                                &fast.drive,
+                                &fast.bucket,
+                                &fast.prefix,
+                                &entries,
+                            )?,
+                        )
+                    }
+                } else {
+                    (
+                        fast.manifest_sha256,
+                        compute_swapdrive_manifest_sha256(
+                            &fast.drive,
+                            &fast.bucket,
+                            &fast.prefix,
+                            &entries,
+                        )?,
+                    )
+                };
                 (
                     fast.kind,
                     fast.drive,
                     fast.bucket,
                     fast.prefix,
-                    fast.manifest_sha256,
+                    emb_sha,
                     entries,
                     Vec::new(),
                     computed,

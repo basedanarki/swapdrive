@@ -2,6 +2,7 @@ mod apfs;
 mod archive;
 mod auth;
 mod bench;
+mod catalog;
 mod compare;
 mod config;
 mod db;
@@ -335,6 +336,11 @@ enum Cmd {
         #[command(subcommand)]
         action: RemoteAction,
     },
+    /// Inspect, compact (split-layer Merkle v2), offload (<4 KiB stub), or hydrate the local SQLite catalog
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogAction,
+    },
     /// Local-only coarse workload insights (12 categories, 140+ extensions, size/age splits, traffic, 4-provider costs, optional --all and --html)
     Insights {
         /// Compute 100% locally with zero network calls (always local; accepted for compatibility)
@@ -589,6 +595,9 @@ enum ManifestAction {
         /// Read SQLite remote_index only (zero filesystem walk; scales to 100+ concurrent readers)
         #[arg(long)]
         index_only: bool,
+        /// Compress output manifest with zstd (also auto-enabled when --output ends with .zst)
+        #[arg(long)]
+        zstd: bool,
     },
     /// Strictly read-only filtered view over a local manifest file or pinned remote manifest object
     View {
@@ -726,6 +735,30 @@ enum RemoteAction {
 }
 
 #[derive(Subcommand)]
+enum CatalogAction {
+    /// Show local SQLite catalog schema version, disk size, WAL/journal size, and cold offload state
+    Status,
+    /// Compact the local catalog into split-layer Merkle v2 format (lossless, atomic; dry-run unless --execute)
+    Compact {
+        /// Actually rewrite and atomically swap swapdrive.sqlite (default is dry-run)
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Compact, zstd-compress, upload, and replace local SQLite catalog with a <4 KiB pointer stub
+    Offload {
+        /// Actually upload and remove local swapdrive.sqlite (default is dry-run)
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Restore a cold-offloaded catalog from remote using read-only auth.ro with SHA-256 verification
+    Hydrate {
+        /// Actually download, verify, and restore local swapdrive.sqlite (default is dry-run)
+        #[arg(long)]
+        execute: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TelemetryAction {
     /// Disable anonymous telemetry (writes telemetry = false to ~/.config/swapdrive/config.toml)
     Disable,
@@ -780,6 +813,12 @@ fn cmd_label(cmd: &Cmd) -> &'static str {
         Cmd::Archive { .. } => "archive",
         Cmd::Remote { action } => match action {
             RemoteAction::Inventory => "remote_inventory",
+        },
+        Cmd::Catalog { action } => match action {
+            CatalogAction::Status => "catalog_status",
+            CatalogAction::Compact { .. } => "catalog_compact",
+            CatalogAction::Offload { .. } => "catalog_offload",
+            CatalogAction::Hydrate { .. } => "catalog_hydrate",
         },
         Cmd::Insights { .. } => "insights",
         Cmd::Telemetry { .. } => "telemetry",
@@ -1213,6 +1252,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Plan { limit } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = engine::build_plan(&root, &cfg, *limit)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1263,6 +1303,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             create_only,
         } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = engine::run_push(
                 &root,
                 &cfg,
@@ -1309,6 +1350,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Enforce { execute, max_bytes } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let mb = match max_bytes {
                 Some(s) => Some(ByteSize::from_str(s)?.as_u64()),
                 None => None,
@@ -1464,6 +1506,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     "pull requires at least one path or --manifest <source>",
                 ));
             }
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             if *dry_run {
                 let rep = ops::run_pull_dry_run(&root, &cfg, paths, ia_cap_override).await?;
                 if cli.json {
@@ -1565,6 +1608,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             create_only,
         } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_sync(
                 &root,
                 &cfg,
@@ -1619,6 +1663,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             stale_secs,
         } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let mb = max_bytes
                 .as_deref()
                 .map(ByteSize::from_str)
@@ -1698,13 +1743,18 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             } else {
                 let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
                 println!(
-                    "gc {tag} {}: expired_pins={}  stale_temp={} ({})  orphan_hashes={}  wal_checkpointed={}  ({:.1} ms)",
+                    "gc {tag} {}: expired_pins={}  stale_temp={} ({})  orphan_hashes={}  wal_checkpointed={}  journal={}->{}  catalog={}->{} (compacted={})  ({:.1} ms)",
                     rep.drive,
                     rep.expired_pins,
                     rep.stale_temp_entries,
                     ByteSize::format_binary(rep.reclaimed_temp_bytes),
                     rep.orphan_hash_rows,
                     rep.wal_checkpointed,
+                    ByteSize::format_binary(rep.journal_before_bytes),
+                    ByteSize::format_binary(rep.journal_after_bytes),
+                    ByteSize::format_binary(rep.catalog_before_bytes),
+                    ByteSize::format_binary(rep.catalog_after_bytes),
+                    rep.catalog_compacted,
                     rep.elapsed_ms,
                 );
             }
@@ -1717,6 +1767,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             limit,
         } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_ls(&root, &cfg, paths, *stubs_only, *limit)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1747,6 +1798,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Info { path } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_info(&root, &cfg, path)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1788,6 +1840,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Mv { src, dst } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_mv(&root, &cfg, src, dst)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1802,6 +1855,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Rm { paths, execute } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_rm(&root, &cfg, paths, *execute)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -2743,8 +2797,10 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 after,
                 limit,
                 index_only,
+                zstd: zstd_flag,
             } => {
                 let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                catalog::ensure_catalog_hydrated(&root, &cfg).await?;
                 let opts = archive::ManifestOptions {
                     prefix: prefix.clone(),
                     since: since.clone(),
@@ -2752,55 +2808,83 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     limit: *limit,
                     index_only: *index_only,
                 };
+                let want_zstd = *zstd_flag
+                    || output
+                        .as_deref()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("zst"))
+                        .unwrap_or(false);
                 if *format == engine::ManifestFormat::Standard {
                     let doc = archive::export_manifest_standard_doc(&root, &cfg, &opts)?;
                     let mut bytes = serde_json::to_vec_pretty(&doc)?;
                     bytes.push(b'\n');
+                    let out_bytes = if want_zstd {
+                        zstd::bulk::compress(&bytes, 6)
+                            .context("failed zstd-compressing manifest")?
+                    } else {
+                        bytes
+                    };
                     if let Some(out_p) = output {
-                        apfs::write_file_atomic_nofollow(out_p, &bytes)?;
+                        apfs::write_file_atomic_nofollow(out_p, &out_bytes)?;
                         if cli.json {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "written": out_p.display().to_string(),
                                     "format": "standard",
+                                    "compressed": want_zstd,
+                                    "bytes": out_bytes.len(),
                                     "manifest_sha256": doc.manifest_sha256,
+                                    "view_sha256": doc.view_sha256,
                                     "count": doc.count,
                                 }))?
                             );
                         } else {
                             println!(
-                                "wrote manifest to {} (manifest_sha256={})",
+                                "wrote manifest to {} ({}, compressed={}, manifest_sha256={})",
                                 out_p.display(),
+                                ByteSize::format_binary(out_bytes.len() as u64),
+                                want_zstd,
                                 &doc.manifest_sha256[..12.min(doc.manifest_sha256.len())]
                             );
                         }
                     } else {
                         use std::io::Write;
                         let mut stdout = io::stdout().lock();
-                        stdout.write_all(&bytes)?;
+                        stdout.write_all(&out_bytes)?;
                     }
                     return Ok(0);
                 }
                 let val = archive::export_manifest_with_opts(&root, &cfg, *format, &opts)?;
                 let mut bytes = serde_json::to_vec_pretty(&val)?;
                 bytes.push(b'\n');
+                let out_bytes = if want_zstd {
+                    zstd::bulk::compress(&bytes, 6)
+                        .context("failed zstd-compressing manifest")?
+                } else {
+                    bytes
+                };
                 if let Some(out_p) = output {
-                    apfs::write_file_atomic_nofollow(out_p, &bytes)?;
+                    apfs::write_file_atomic_nofollow(out_p, &out_bytes)?;
                     if cli.json {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "written": out_p.display().to_string(),
                                 "format": format!("{format:?}").to_ascii_lowercase(),
+                                "compressed": want_zstd,
+                                "bytes": out_bytes.len(),
                                 "manifest_sha256": val.get("manifest_sha256"),
                                 "count": val.get("count"),
                             }))?
                         );
                     } else {
                         println!(
-                            "wrote manifest to {} (manifest_sha256={})",
+                            "wrote manifest to {} ({}, compressed={}, manifest_sha256={})",
                             out_p.display(),
+                            ByteSize::format_binary(out_bytes.len() as u64),
+                            want_zstd,
                             val.get("manifest_sha256")
                                 .and_then(|v| v.as_str())
                                 .map(|s| &s[..12.min(s.len())])
@@ -2810,7 +2894,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 } else {
                     use std::io::Write;
                     let mut stdout = io::stdout().lock();
-                    stdout.write_all(&bytes)?;
+                    stdout.write_all(&out_bytes)?;
                 }
                 Ok(0)
             }
@@ -3113,6 +3197,119 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             sc
                         );
                     }
+                }
+                Ok(0)
+            }
+        },
+
+        Cmd::Catalog { action } => match action {
+            CatalogAction::Status => {
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                let rep = catalog::catalog_status(&root, &cfg)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "catalog {}: state={}  schema=v{}  sqlite={}  wal={}  journal={}",
+                        rep.drive,
+                        rep.state,
+                        rep.schema_version,
+                        ByteSize::format_binary(rep.local_sqlite_bytes),
+                        ByteSize::format_binary(rep.local_wal_bytes),
+                        ByteSize::format_binary(rep.local_journal_bytes),
+                    );
+                    println!(
+                        "  rows: objects={}  blobs={} (hot={})  mirrors={} (hot={})",
+                        rep.objects, rep.blobs, rep.blobs_hot, rep.mirrors, rep.mirror_hot
+                    );
+                    if let Some(ref st) = rep.offloaded_stub {
+                        println!(
+                            "  offloaded: key={}  compressed={}  raw={}  at={}",
+                            st.key,
+                            ByteSize::format_binary(st.compressed_bytes),
+                            ByteSize::format_binary(st.raw_bytes),
+                            st.offloaded_at
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            CatalogAction::Compact { execute } => {
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                if *execute && cfg.is_stop_present(&root) {
+                    return Err(error::SwapError::refused(
+                        "STOP file is present; refusing catalog compact",
+                    ));
+                }
+                let _lock = if *execute {
+                    Some(engine::acquire_write_lease(
+                        &root,
+                        &cfg,
+                        "catalog-compact",
+                        "state",
+                    )?)
+                } else {
+                    None
+                };
+                let state_dir = cfg.state_dir_path(&root);
+                let rep = catalog::compact_state_db_in_dir(&state_dir, *execute)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
+                    println!(
+                        "catalog compact {tag} {}: v{}->v{}  {} -> {} (saved {})  objects={}  blobs={} ({} pages)  mirrors={} ({} ct / {} mt trees)  ({:.1} ms)",
+                        cfg.drive.name,
+                        rep.from_schema,
+                        rep.to_schema,
+                        ByteSize::format_binary(rep.before_bytes),
+                        ByteSize::format_binary(rep.after_bytes),
+                        ByteSize::format_binary(rep.saved_bytes),
+                        rep.objects,
+                        rep.blobs,
+                        rep.blob_pages,
+                        rep.mirrors,
+                        rep.unique_content_trees,
+                        rep.unique_meta_trees,
+                        rep.elapsed_ms,
+                    );
+                }
+                Ok(0)
+            }
+            CatalogAction::Offload { execute } => {
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                let rep = catalog::catalog_offload(&root, &cfg, *execute).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
+                    println!(
+                        "catalog offload {tag} {}: raw={}  zstd={}  stub={}  key={}  ({:.1} ms)",
+                        rep.drive,
+                        ByteSize::format_binary(rep.raw_sqlite_bytes),
+                        ByteSize::format_binary(rep.compressed_bytes),
+                        ByteSize::format_binary(rep.local_stub_bytes),
+                        rep.remote_key,
+                        rep.elapsed_ms,
+                    );
+                }
+                Ok(0)
+            }
+            CatalogAction::Hydrate { execute } => {
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                let rep = catalog::catalog_hydrate(&root, &cfg, *execute).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
+                    println!(
+                        "catalog hydrate {tag} {}: already_local={}  restored={}  key={}  ({:.1} ms)",
+                        rep.drive,
+                        rep.already_local,
+                        ByteSize::format_binary(rep.restored_bytes),
+                        rep.remote_key.as_deref().unwrap_or("-"),
+                        rep.elapsed_ms,
+                    );
                 }
                 Ok(0)
             }
@@ -3505,6 +3702,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
 
         Cmd::Url { target, ttl } => {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let (key, prof) = engine::resolve_remote_key_and_profile(&root, &cfg, target)?;
             let url =
                 remote::RemoteClient::presign_get_on_profile(&cfg, &key, *ttl, prof.as_deref())

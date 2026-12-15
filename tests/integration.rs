@@ -4840,6 +4840,439 @@ settle_seconds = 0
     let _ = srv.join();
 }
 
+#[test]
+fn catalog_v1_migration_v2_compaction_and_lossless_parity() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_local_drive(
+        root,
+        r#"
+[layout]
+mode = "cas"
+pack_enabled = false
+
+[[policy.rules]]
+match = ["worktree_a/**", "worktree_b/**"]
+action = "mirror"
+"#,
+    );
+
+    let remote_root = root.join(".swapdrive/local-remote");
+    fs::create_dir_all(&remote_root).unwrap();
+    fs::create_dir_all(root.join("worktree_a/sub/nested")).unwrap();
+    fs::create_dir_all(root.join("worktree_b/sub/nested")).unwrap();
+    fs::create_dir_all(root.join("evicted")).unwrap();
+
+    let payload_1 = b"shared parquet block alpha 0123456789".repeat(64);
+    let payload_2 = b"shared parquet block beta  9876543210".repeat(64);
+    let payload_3 = b"standalone offloaded blob payload".repeat(32);
+    let sha1 = sha256_hex(&payload_1);
+    let sha2 = sha256_hex(&payload_2);
+    let sha3 = sha256_hex(&payload_3);
+
+    let k1 = format!("test/cas/{}/{}", &sha1[..2], sha1);
+    let k2 = format!("test/cas/{}/{}", &sha2[..2], sha2);
+    let k3 = format!("test/cas/{}/{}", &sha3[..2], sha3);
+    for (k, data) in [(&k1, &payload_1), (&k2, &payload_2), (&k3, &payload_3)] {
+        let p = remote_root.join(k);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+    }
+
+    // Synthesize a genuine legacy v1 SQLite database WITH the duplicate idx_remote_key_member index.
+    let state_dir = root.join(".swapdrive/state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("swapdrive.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE hash_index (
+                rel_path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                ino INTEGER NOT NULL,
+                dev INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                blake3 TEXT,
+                is_secret INTEGER NOT NULL DEFAULT 0,
+                is_sqlite INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE remote_index (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                object_key TEXT NOT NULL,
+                rel_path TEXT,
+                sha256 TEXT NOT NULL,
+                blake3 TEXT,
+                bytes INTEGER NOT NULL,
+                stored_bytes INTEGER NOT NULL,
+                encoding TEXT NOT NULL,
+                member TEXT,
+                pack_sha256 TEXT,
+                pack_offset INTEGER,
+                pack_length INTEGER,
+                pack_codec TEXT,
+                gdrive_profile TEXT,
+                storage_class TEXT,
+                verified_at TEXT NOT NULL,
+                verify_mode TEXT NOT NULL,
+                UNIQUE(object_key, member)
+            );
+            CREATE INDEX idx_remote_sha ON remote_index(sha256);
+            CREATE INDEX idx_remote_rel_path ON remote_index(rel_path);
+            CREATE INDEX idx_remote_key_member ON remote_index(object_key, member);
+            CREATE TABLE mirror_index (
+                rel_path TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                mode INTEGER NOT NULL,
+                object_key TEXT NOT NULL,
+                encoding TEXT NOT NULL,
+                member TEXT,
+                pack_offset INTEGER,
+                pack_length INTEGER,
+                pack_codec TEXT,
+                gdrive_profile TEXT,
+                storage_class TEXT,
+                synced_at TEXT NOT NULL
+            );
+            CREATE TABLE pins (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                holder TEXT,
+                reason TEXT NOT NULL,
+                pinned_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                bytes INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .unwrap();
+
+        let ts = "2026-12-15T01:00:00Z";
+        for (k, rel, sha, sz) in [
+            (&k1, "worktree_a/sub/nested/part_0.parquet", &sha1, payload_1.len() as i64),
+            (&k2, "worktree_a/sub/nested/part_1.parquet", &sha2, payload_2.len() as i64),
+            (&k3, "evicted/only_remote.bin", &sha3, payload_3.len() as i64),
+        ] {
+            conn.execute(
+                "INSERT INTO remote_index(object_key, rel_path, sha256, bytes, stored_bytes, encoding, member, verified_at, verify_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'identity', '', ?5, 'checksum_sha256')",
+                rusqlite::params![k, rel, sha, sz, ts],
+            )
+            .unwrap();
+        }
+        // Populate 2 duplicated subtrees with DIFFERENT nanosecond mtime_ns to test Split-Layer Merkle dedup.
+        for (rel, sha, sz, mtime, mode, k) in [
+            ("worktree_a/sub/nested/part_0.parquet", &sha1, payload_1.len() as i64, 1_765_000_001_123_456_789i64, 0o644i64, &k1),
+            ("worktree_a/sub/nested/part_1.parquet", &sha2, payload_2.len() as i64, 1_765_000_002_987_654_321i64, 0o755i64, &k2),
+            ("worktree_b/sub/nested/part_0.parquet", &sha1, payload_1.len() as i64, 1_765_111_001_555_444_333i64, 0o644i64, &k1),
+            ("worktree_b/sub/nested/part_1.parquet", &sha2, payload_2.len() as i64, 1_765_111_002_222_111_000i64, 0o755i64, &k2),
+        ] {
+            conn.execute(
+                "INSERT INTO mirror_index(rel_path, sha256, bytes, mtime_ns, mode, object_key, encoding, member, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'identity', '', ?7)",
+                rusqlite::params![rel, sha, sz, mtime, mode, k, ts],
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Status sees schema v1 and exact row counts.
+    let st1 = run_cold_json(root, &["catalog", "status"]);
+    assert_eq!(st1["state"], "local");
+    assert_eq!(st1["schema_version"], 1);
+    assert_eq!(st1["objects"], 3);
+    assert_eq!(st1["blobs"], 3);
+    assert_eq!(st1["mirrors"], 4);
+
+    // 2. Dry-run compact leaves v1 untouched; manifest baseline before compaction.
+    let man_before = run_cold_json(root, &["manifest", "export", "--index-only"]);
+    let dry = run_cold_json(root, &["catalog", "compact"]);
+    assert_eq!(dry["execute"], false);
+    assert_eq!(dry["from_schema"], 1);
+    assert_eq!(run_cold_json(root, &["catalog", "status"])["schema_version"], 1);
+
+    // 3. Execute v1 -> v2 compaction.
+    let cmp = run_cold_json(root, &["catalog", "compact", "--execute"]);
+    assert_eq!(cmp["execute"], true);
+    assert_eq!(cmp["from_schema"], 1);
+    assert_eq!(cmp["to_schema"], 2);
+    assert_eq!(cmp["objects"], 3);
+    assert_eq!(cmp["blobs"], 3);
+    assert_eq!(cmp["mirrors"], 4);
+    assert!(
+        cmp["unique_content_trees"].as_u64().unwrap() < cmp["unique_meta_trees"].as_u64().unwrap(),
+        "identical subtrees with different mtimes must deduplicate in ContentTree: {cmp}"
+    );
+
+    // 4. Verify v2 schema status and 100% bit-exact manifest parity.
+    let st2 = run_cold_json(root, &["catalog", "status"]);
+    assert_eq!(st2["schema_version"], 2);
+    assert_eq!(st2["blobs"], 3);
+    assert_eq!(st2["mirrors"], 4);
+
+    let man_after = run_cold_json(root, &["manifest", "export", "--index-only"]);
+    assert_eq!(
+        man_before["manifest_sha256"], man_after["manifest_sha256"],
+        "v1 -> v2 compaction must preserve exact canonical manifest_sha256"
+    );
+    assert_eq!(man_before["count"], man_after["count"]);
+
+    // 5. Point lookups (`info`) and `sync --restore-missing --execute` work seamlessly on v2.
+    let info_b1 = run_cold_json(root, &["info", "worktree_b/sub/nested/part_1.parquet"]);
+    assert_eq!(info_b1["sha256"], sha2);
+    assert_eq!(info_b1["object_key"], k2);
+
+    let restore = run_cold_json(root, &["sync", "--restore-missing", "--execute"]);
+    assert_eq!(restore["restore"]["restored"], 4);
+    assert_eq!(
+        fs::read(root.join("worktree_b/sub/nested/part_1.parquet")).unwrap(),
+        payload_2
+    );
+    let mode_b1 = fs::metadata(root.join("worktree_b/sub/nested/part_1.parquet"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_b1, 0o755);
+
+    // 6. Test hot-overlay mutation (`mv` + `rm`) followed by v2 -> v2 re-compaction.
+    let mv_rep = run_cold_json(
+        root,
+        &[
+            "mv",
+            "worktree_b/sub/nested/part_0.parquet",
+            "worktree_b/sub/nested/part_0_renamed.parquet",
+        ],
+    );
+    assert_eq!(mv_rep["moved_file"], true);
+    let rm_rep = run_cold_json(root, &["rm", "worktree_a/sub/nested/part_0.parquet", "--execute"]);
+    assert_eq!(rm_rep["removed_files"].as_array().unwrap().len(), 1);
+
+    let st_hot = run_cold_json(root, &["catalog", "status"]);
+    assert!(st_hot["mirror_hot"].as_u64().unwrap() >= 2);
+
+    let cmp2 = run_cold_json(root, &["catalog", "compact", "--execute"]);
+    assert_eq!(cmp2["from_schema"], 2);
+    assert_eq!(cmp2["to_schema"], 2);
+    assert_eq!(cmp2["mirrors"], 3);
+
+    let info_renamed = run_cold_json(root, &["info", "worktree_b/sub/nested/part_0_renamed.parquet"]);
+    assert_eq!(info_renamed["sha256"], sha1);
+    let st_clean = run_cold_json(root, &["catalog", "status"]);
+    assert_eq!(st_clean["mirror_hot"], 0);
+}
+
+#[test]
+fn wal_journal_auto_compaction_and_cold_catalog_offload_hydrate() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_local_drive(
+        root,
+        r#"
+[layout]
+mode = "cas"
+pack_enabled = false
+
+[[policy.rules]]
+match = ["corpus/**"]
+action = "mirror"
+"#,
+    );
+
+    fs::create_dir_all(root.join("corpus/sub")).unwrap();
+    let data_a = b"corpus file alpha contents for offload test".repeat(128);
+    let data_b = b"corpus file beta  contents for offload test".repeat(128);
+    let sha_a = sha256_hex(&data_a);
+    fs::write(root.join("corpus/sub/alpha.bin"), &data_a).unwrap();
+    fs::write(root.join("corpus/sub/beta.bin"), &data_b).unwrap();
+
+    // Sync mirror (creates brand-new v2 SQLite catalog directly).
+    let sync_rep = run_cold_json(root, &["sync", "--execute"]);
+    assert_eq!(sync_rep["push"]["uploaded_objects"], 2);
+    assert_eq!(run_cold_json(root, &["catalog", "status"])["schema_version"], 2);
+
+    // Write a bloated WAL journal containing committed transactions, 1 uncommitted upload-intent,
+    // 1 uncommitted offload-prepare, 1 stale fetch (2020), and 1 recent fetch (2099).
+    let journal = root.join(".swapdrive/offload-journal.jsonl");
+    let mut jtext = String::new();
+    for i in 0..400 {
+        jtext.push_str(&format!(
+            "{{\"op\":\"upload-intent\",\"tx_id\":\"tx-{i}\",\"at\":\"2026-12-15T00:00:00Z\",\"path\":\"corpus/f{i}.bin\",\"key\":\"test/k{i}\",\"bytes\":100}}\n\
+             {{\"op\":\"upload-commit\",\"tx_id\":\"tx-{i}\",\"at\":\"2026-12-15T00:00:01Z\",\"path\":\"corpus/f{i}.bin\",\"key\":\"test/k{i}\",\"bytes\":100}}\n"
+        ));
+    }
+    jtext.push_str("{\"op\":\"upload-intent\",\"tx_id\":\"tx-pending-up\",\"at\":\"2026-12-15T01:00:00Z\",\"path\":\"corpus/p.bin\",\"key\":\"test/kp\",\"bytes\":10}\n");
+    jtext.push_str("{\"op\":\"offload-prepare\",\"tx_id\":\"tx-pending-ev\",\"at\":\"2026-12-15T01:00:00Z\",\"path\":\"corpus/e.bin\",\"key\":\"test/ke\",\"bytes\":10}\n");
+    jtext.push_str("{\"op\":\"fetch\",\"at\":\"2020-01-01T00:00:00Z\",\"path\":\"corpus/old.bin\",\"bytes\":10}\n");
+    jtext.push_str("{\"op\":\"fetch\",\"at\":\"2099-01-01T00:00:00Z\",\"path\":\"corpus/hot.bin\",\"bytes\":10}\n");
+    fs::write(&journal, &jtext).unwrap();
+    let before_jlen = fs::metadata(&journal).unwrap().len();
+    assert!(before_jlen > 60_000);
+
+    // Dry-run GC must not modify journal.
+    let gc_dry = run_cold_json(root, &["gc"]);
+    assert_eq!(gc_dry["execute"], false);
+    assert_eq!(fs::metadata(&journal).unwrap().len(), before_jlen);
+
+    // Execute GC: compacts journal, dropping all 800 committed lines + 1 stale fetch, keeping 3 live lines.
+    let gc_exec = run_cold_json(root, &["gc", "--execute"]);
+    assert_eq!(gc_exec["execute"], true);
+    assert_eq!(gc_exec["journal_dropped_lines"], 801);
+    let kept = fs::read_to_string(&journal).unwrap();
+    let kept_lines: Vec<&str> = kept.lines().collect();
+    assert_eq!(kept_lines.len(), 3, "expected 3 surviving journal lines, got: {kept}");
+    assert!(kept.contains("tx-pending-up"));
+    assert!(kept.contains("tx-pending-ev"));
+    assert!(kept.contains("corpus/hot.bin"));
+    assert!(!kept.contains("corpus/old.bin"));
+
+    // Cold catalog offload dry-run leaves local SQLite intact.
+    let off_dry = run_cold_json(root, &["catalog", "offload"]);
+    assert_eq!(off_dry["execute"], false);
+    assert!(root.join(".swapdrive/state/swapdrive.sqlite").is_file());
+
+    // Execute cold catalog offload -> removes local SQLite, writes <4 KiB catalog.offloaded stub.
+    let off_exec = run_cold_json(root, &["catalog", "offload", "--execute"]);
+    assert_eq!(off_exec["execute"], true);
+    assert!(!root.join(".swapdrive/state/swapdrive.sqlite").exists());
+    let stub_path = root.join(".swapdrive/state/catalog.offloaded");
+    assert!(stub_path.is_file());
+    assert!(fs::metadata(&stub_path).unwrap().len() < 4096);
+
+    // `catalog status` stays offloaded WITHOUT hydrating.
+    let st_off = run_cold_json(root, &["catalog", "status"]);
+    assert_eq!(st_off["state"], "offloaded");
+    assert_eq!(st_off["mirrors"], 2);
+    assert!(!root.join(".swapdrive/state/swapdrive.sqlite").exists());
+
+    // Running `info` transparently hydrates the cold catalog via auth.ro and returns exact metadata.
+    let info_a = run_cold_json(root, &["info", "corpus/sub/alpha.bin"]);
+    assert_eq!(info_a["sha256"], sha_a);
+    assert!(root.join(".swapdrive/state/swapdrive.sqlite").is_file());
+    assert!(!stub_path.exists());
+
+    // Offload again, tamper with remote compressed catalog, and verify hydrate FAILS CLOSED.
+    let off2 = run_cold_json(root, &["catalog", "offload", "--execute"]);
+    let rkey = off2["remote_key"].as_str().unwrap();
+    let remote_obj = root.join(".swapdrive/local-remote").join(rkey);
+    let mut tampered = fs::read(&remote_obj).unwrap();
+    tampered[0] ^= 0xFF;
+    fs::write(&remote_obj, &tampered).unwrap();
+
+    let bad_hyd = run_cold(root, &["--json", "catalog", "hydrate", "--execute"]);
+    assert!(
+        !bad_hyd.status.success(),
+        "tampered remote catalog must fail SHA-256 verification closed"
+    );
+    assert!(!root.join(".swapdrive/state/swapdrive.sqlite").exists());
+    assert!(stub_path.is_file());
+}
+
+#[test]
+fn manifest_zstd_export_and_prefix_filtered_verify_and_pull() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_local_drive(
+        root,
+        r#"
+[layout]
+mode = "cas"
+pack_enabled = false
+"#,
+    );
+
+    fs::create_dir_all(root.join("dir_a/sub")).unwrap();
+    fs::create_dir_all(root.join("dir_b")).unwrap();
+    let bytes_a1 = b"alpha-1 dataset chunk".repeat(128);
+    let bytes_a2 = b"alpha-2 dataset chunk".repeat(128);
+    let bytes_b1 = b"beta-1  dataset chunk".repeat(128);
+    fs::write(root.join("dir_a/sub/one.bin"), &bytes_a1).unwrap();
+    fs::write(root.join("dir_a/two.bin"), &bytes_a2).unwrap();
+    fs::write(root.join("dir_b/other.bin"), &bytes_b1).unwrap();
+
+    let push = run_cold_json(root, &["push", "dir_a", "dir_b", "--execute", "--evict"]);
+    assert_eq!(push["uploaded_objects"], 3);
+
+    // 1. Export full manifest as `.json.zst` (auto-compressed by extension).
+    let full_zst = root.join("full.manifest.json.zst");
+    let exp_full = run_cold_json(
+        root,
+        &[
+            "manifest",
+            "export",
+            "--index-only",
+            "-o",
+            full_zst.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(exp_full["compressed"], true);
+    let raw_full = fs::read(&full_zst).unwrap();
+    assert_eq!(&raw_full[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+
+    let ver_full = run_cold_json(root, &["manifest", "verify", full_zst.to_str().unwrap()]);
+    assert_eq!(ver_full["valid"], true);
+    assert_eq!(ver_full["entry_count"], 3);
+
+    // 2. Export `--prefix dir_a --zstd` filtered manifest (has view_sha256 anchored to global manifest_sha256).
+    let sub_zst = root.join("dir_a.manifest.zst");
+    let exp_sub = run_cold_json(
+        root,
+        &[
+            "manifest",
+            "export",
+            "--index-only",
+            "--prefix",
+            "dir_a",
+            "--zstd",
+            "-o",
+            sub_zst.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(exp_sub["compressed"], true);
+    assert_eq!(exp_sub["count"], 2);
+    assert_eq!(exp_sub["manifest_sha256"], exp_full["manifest_sha256"]);
+    assert!(exp_sub["view_sha256"].as_str().unwrap().len() == 64);
+
+    // Filtered `.zst` manifest MUST verify cleanly.
+    let ver_sub = run_cold_json(root, &["manifest", "verify", sub_zst.to_str().unwrap()]);
+    assert_eq!(ver_sub["valid"], true, "filtered zstd manifest verify failed: {ver_sub}");
+    assert_eq!(ver_sub["entry_count"], 2);
+
+    // Pull directly from the filtered `.zst` manifest into a fresh destination directory.
+    let restore_dir = TempDir::new().unwrap();
+    let pull_sub = run_cold_json(
+        root,
+        &[
+            "pull",
+            "--manifest",
+            sub_zst.to_str().unwrap(),
+            "--dest",
+            restore_dir.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(pull_sub["ok"], 2);
+    assert_eq!(pull_sub["failed"], 0);
+    assert_eq!(fs::read(restore_dir.path().join("dir_a/sub/one.bin")).unwrap(), bytes_a1);
+    assert_eq!(fs::read(restore_dir.path().join("dir_a/two.bin")).unwrap(), bytes_a2);
+    assert!(!restore_dir.path().join("dir_b/other.bin").exists());
+
+    // Tamper with one entry inside the filtered `.zst` manifest -> MUST fail view_sha256 check.
+    let mut doc: Value = serde_json::from_slice(&zstd::stream::decode_all(&fs::read(&sub_zst).unwrap()[..]).unwrap()).unwrap();
+    doc["entries"][0]["bytes"] = serde_json::json!(999999);
+    let tampered_zst = zstd::bulk::compress(&serde_json::to_vec(&doc).unwrap(), 3).unwrap();
+    let bad_path = root.join("tampered.manifest.zst");
+    fs::write(&bad_path, tampered_zst).unwrap();
+    let bad_ver = run_cold(root, &["--json", "manifest", "verify", bad_path.to_str().unwrap()]);
+    assert!(
+        !bad_ver.status.success(),
+        "tampered filtered zstd manifest must fail view_sha256 verification"
+    );
+}
+
 
 
 

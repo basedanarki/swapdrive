@@ -620,6 +620,12 @@ pub struct GcReport {
     pub reclaimed_temp_bytes: u64,
     pub orphan_hash_rows: usize,
     pub wal_checkpointed: bool,
+    pub journal_before_bytes: u64,
+    pub journal_after_bytes: u64,
+    pub journal_dropped_lines: usize,
+    pub catalog_before_bytes: u64,
+    pub catalog_after_bytes: u64,
+    pub catalog_compacted: bool,
     pub elapsed_ms: f64,
 }
 
@@ -725,10 +731,17 @@ pub(crate) fn run_gc_inner(
     }
 
     let now_str = now_iso();
+    let now_ep = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
     let suffix = &cfg.drive.stub_suffix;
     let mut expired_pins = 0usize;
     let mut orphan_paths: Vec<String> = Vec::new();
     let mut wal_checkpointed = false;
+    let mut catalog_before_bytes = 0u64;
+    let mut catalog_after_bytes = 0u64;
+    let mut catalog_compacted = false;
 
     if execute {
         if StateDb::exists_in(&state_dir) {
@@ -745,6 +758,21 @@ pub(crate) fn run_gc_inner(
             orphan_paths.truncate(deleted);
             db.wal_checkpoint_truncate()?;
             wal_checkpointed = true;
+            let should_compact = db.needs_auto_compact();
+            drop(db);
+            if should_compact {
+                if let Ok(crep) = crate::catalog::compact_state_db_in_dir(&state_dir, true) {
+                    catalog_before_bytes = crep.before_bytes;
+                    catalog_after_bytes = crep.after_bytes;
+                    catalog_compacted = true;
+                }
+            } else {
+                let db_sz = fs::metadata(StateDb::db_path(&state_dir))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                catalog_before_bytes = db_sz;
+                catalog_after_bytes = db_sz;
+            }
         }
     } else if let Some(db) = StateDb::open_readonly_if_exists(&state_dir)? {
         expired_pins = db.count_expired_pins(&now_str)?;
@@ -755,7 +783,19 @@ pub(crate) fn run_gc_inner(
                 orphan_paths.push(h.rel_path);
             }
         }
+        let db_sz = fs::metadata(StateDb::db_path(&state_dir))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        catalog_before_bytes = db_sz;
+        catalog_after_bytes = db_sz;
     }
+
+    let jrep = crate::stub::compact_journal(
+        &cfg.journal_file_path(root),
+        cfg.budget.refetch_hold_hours,
+        now_ep,
+        !execute,
+    )?;
 
     Ok(GcReport {
         drive: cfg.drive.name.clone(),
@@ -765,6 +805,12 @@ pub(crate) fn run_gc_inner(
         reclaimed_temp_bytes,
         orphan_hash_rows: orphan_paths.len(),
         wal_checkpointed,
+        journal_before_bytes: jrep.before_bytes,
+        journal_after_bytes: jrep.after_bytes,
+        journal_dropped_lines: jrep.dropped_lines,
+        catalog_before_bytes,
+        catalog_after_bytes,
+        catalog_compacted,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }

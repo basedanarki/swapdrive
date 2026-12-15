@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -359,13 +359,23 @@ pub fn reconcile_journal(
     if md.file_type().is_symlink() || !md.is_file() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(journal_path)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(journal_path)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
     let mut prepared: Vec<(String, Vec<PrepareMember>)> = Vec::new();
     let mut seen_tx: HashMap<String, usize> = HashMap::new();
     let mut finished: HashSet<String> = HashSet::new();
 
-    for line in content.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
             continue;
         };
         let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) else {
@@ -600,13 +610,26 @@ pub fn pending_multipart_aborts(journal_path: &Path) -> Result<Vec<PendingMultip
     if md.file_type().is_symlink() || !md.is_file() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(journal_path)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(journal_path)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
     let mut pending: Vec<PendingMultipartAbort> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut resolved: HashSet<(String, String)> = HashSet::new();
 
-    for line in content.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.contains("multipart-abort-") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
             continue;
         };
         let Some(op) = v.get("op").and_then(|x| x.as_str()) else {
@@ -648,40 +671,67 @@ pub fn pending_upload_intents(journal_path: &Path) -> Result<Vec<UploadIntentRec
     if md.file_type().is_symlink() || !md.is_file() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(journal_path)?;
-    let mut intents: Vec<UploadIntentRecord> = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // Pass 1 (O(tx_ids) memory): collect all committed/aborted tx_ids without parsing multi-MB member arrays.
     let mut finished: HashSet<String> = HashSet::new();
-
-    for line in content.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) else {
-            continue;
-        };
-        match v.get("op").and_then(|x| x.as_str()) {
-            Some("upload-intent") => {
-                if let Ok(rec) = serde_json::from_value::<UploadIntentRecord>(v) {
-                    if let Some(&idx) = seen.get(&rec.tx_id) {
-                        intents[idx] = rec;
-                    } else {
-                        seen.insert(rec.tx_id.clone(), intents.len());
-                        intents.push(rec);
-                    }
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(journal_path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if !line.contains("\"upload-commit\"") && !line.contains("\"upload-abort\"") {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim_end()) {
+                if let (Some("upload-commit" | "upload-abort"), Some(tx)) = (
+                    v.get("op").and_then(|x| x.as_str()),
+                    v.get("tx_id").and_then(|x| x.as_str()),
+                ) {
+                    finished.insert(tx.to_string());
                 }
             }
-            Some("upload-commit" | "upload-abort") => {
-                finished.insert(tx.to_string());
-            }
-            _ => {}
         }
     }
-
-    Ok(intents
-        .into_iter()
-        .filter(|it| !finished.contains(&it.tx_id) && !it.members.is_empty())
-        .collect())
+    // Pass 2 (streaming): deserialize ONLY unfinished `upload-intent` lines!
+    let mut intents: Vec<UploadIntentRecord> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(journal_path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if !line.contains("\"upload-intent\"") {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<UploadIntentRecord>(line.trim_end()) {
+                if finished.contains(&rec.tx_id) || rec.members.is_empty() {
+                    continue;
+                }
+                if let Some(&idx) = seen.get(&rec.tx_id) {
+                    intents[idx] = rec;
+                } else {
+                    seen.insert(rec.tx_id.clone(), intents.len());
+                    intents.push(rec);
+                }
+            }
+        }
+    }
+    Ok(intents)
 }
 
 /// Relative paths fetched back within `hold_hours` so eviction does not immediately re-offload them.
@@ -690,12 +740,28 @@ pub fn recent_fetches(journal_path: &Path, hold_hours: f64, now_epoch_secs: f64)
     if hold_hours <= 0.0 {
         return out;
     }
-    let Ok(content) = fs::read_to_string(journal_path) else {
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(journal_path)
+    else {
         return out;
     };
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
     let window = hold_hours * 3600.0;
-    for line in content.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if !line.contains("\"fetch\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
             continue;
         };
         if v.get("op").and_then(|x| x.as_str()) != Some("fetch") {
@@ -715,6 +781,211 @@ pub fn recent_fetches(journal_path: &Path, hold_hours: f64, now_epoch_secs: f64)
         }
     }
     out
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct JournalCompactReport {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub kept_lines: usize,
+    pub dropped_lines: usize,
+}
+
+/// Crash-safe streaming WAL journal compaction: drops committed/rolled-back/resolved pairs and
+/// expired `fetch` entries while preserving 100% of uncommitted `offload-prepare`, `upload-intent`,
+/// `multipart-abort-failed`, and active `refetch_hold_hours` `fetch` entries.
+pub fn compact_journal(
+    journal_path: &Path,
+    hold_hours: f64,
+    now_epoch_secs: f64,
+    dry_run: bool,
+) -> Result<JournalCompactReport> {
+    let Ok(md) = fs::symlink_metadata(journal_path) else {
+        return Ok(JournalCompactReport::default());
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Ok(JournalCompactReport::default());
+    }
+    let before_bytes = md.len();
+    if before_bytes == 0 {
+        return Ok(JournalCompactReport::default());
+    }
+
+    // Pass 1 (streaming): identify every finished transaction / resolved multipart abort.
+    let mut finished_offload: HashSet<String> = HashSet::new();
+    let mut finished_upload: HashSet<String> = HashSet::new();
+    let mut resolved_multipart: HashSet<(String, String)> = HashSet::new();
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(journal_path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trim = line.trim_end();
+            if trim.is_empty() {
+                continue;
+            }
+            // Fast substring prefilter: skip giant `upload-intent` lines in Pass 1!
+            if !trim.contains("-commit\"")
+                && !trim.contains("-rollback\"")
+                && !trim.contains("-abort\"")
+                && !trim.contains("-resolved\"")
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trim) else {
+                continue;
+            };
+            match v.get("op").and_then(|x| x.as_str()) {
+                Some("offload-commit" | "offload-rollback") => {
+                    if let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) {
+                        finished_offload.insert(tx.to_string());
+                    }
+                }
+                Some("upload-commit" | "upload-abort") => {
+                    if let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) {
+                        finished_upload.insert(tx.to_string());
+                    }
+                }
+                Some("multipart-abort-resolved") => {
+                    if let (Some(k), Some(u)) = (
+                        v.get("object_key").and_then(|x| x.as_str()),
+                        v.get("upload_id").and_then(|x| x.as_str()),
+                    ) {
+                        resolved_multipart.insert((k.to_string(), u.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2 (streaming): retain ONLY active/uncommitted records and in-window fetch records.
+    let parent = journal_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("journal path has no parent"))?;
+    let tmp_path = parent.join(format!(
+        ".offload-journal.compact.{}.{}.tmp",
+        std::process::id(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let mut out_file = if dry_run {
+        None
+    } else {
+        Some(create_unique_nofollow(&tmp_path, 0o644)?)
+    };
+
+    let window = hold_hours.max(0.0) * 3600.0;
+    let mut kept_lines = 0usize;
+    let mut dropped_lines = 0usize;
+    let mut after_bytes = 0u64;
+
+    let pass2_res: Result<()> = (|| {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(journal_path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trim = line.trim_end();
+            if trim.is_empty() {
+                dropped_lines += 1;
+                continue;
+            }
+            let mut keep = false;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trim) {
+                match v.get("op").and_then(|x| x.as_str()) {
+                    Some("offload-prepare") => {
+                        if let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) {
+                            keep = !finished_offload.contains(tx);
+                        }
+                    }
+                    Some("upload-intent") => {
+                        if let Some(tx) = v.get("tx_id").and_then(|x| x.as_str()) {
+                            keep = !finished_upload.contains(tx);
+                        }
+                    }
+                    Some("multipart-abort-failed") => {
+                        if let (Some(k), Some(u)) = (
+                            v.get("object_key").and_then(|x| x.as_str()),
+                            v.get("upload_id").and_then(|x| x.as_str()),
+                        ) {
+                            keep = !resolved_multipart.contains(&(k.to_string(), u.to_string()));
+                        }
+                    }
+                    Some("fetch") if window > 0.0 => {
+                        if let Some(at) = v.get("at").and_then(|x| x.as_str()) {
+                            if let Ok(dt) = DateTime::parse_from_rfc3339(at) {
+                                let ts = dt.timestamp() as f64
+                                    + (dt.timestamp_subsec_nanos() as f64) * 1e-9;
+                                keep = now_epoch_secs - ts < window;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Committed/rolled-back/resolved markers & informational records are droppable.
+                        keep = false;
+                    }
+                }
+            } else {
+                // Preserve unparseable lines conservatively rather than silently discarding unknown state.
+                keep = true;
+            }
+
+            if keep {
+                kept_lines += 1;
+                after_bytes += (trim.len() as u64) + 1;
+                if let Some(ref mut of) = out_file {
+                    of.write_all(trim.as_bytes())?;
+                    of.write_all(b"\n")?;
+                }
+            } else {
+                dropped_lines += 1;
+            }
+        }
+        if let Some(mut of) = out_file.take() {
+            of.flush()?;
+            of.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = pass2_res {
+        if !dry_run {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        return Err(e);
+    }
+
+    if !dry_run {
+        if dropped_lines == 0 {
+            let _ = fs::remove_file(&tmp_path);
+            after_bytes = before_bytes;
+        } else {
+            fs::rename(&tmp_path, journal_path)?;
+            let _ = fsync_dir(parent);
+        }
+    }
+
+    Ok(JournalCompactReport {
+        before_bytes,
+        after_bytes,
+        kept_lines,
+        dropped_lines,
+    })
 }
 
 pub fn now_iso() -> String {
@@ -816,5 +1087,40 @@ mod tests {
         assert_eq!(actions2[0].action, "committed");
         assert!(!staged2.exists());
         assert!(root.join("b.bin.offloaded").is_file());
+    }
+
+    #[test]
+    fn compact_journal_drops_committed_and_preserves_uncommitted_and_recent_fetches() {
+        let dir = TempDir::new().unwrap();
+        let j = dir.path().join("offload-journal.jsonl");
+        let now_str = now_iso();
+        let now_ep = Utc::now().timestamp() as f64;
+        append_journal_batch(
+            &j,
+            &[
+                serde_json::json!({"at": now_str, "op": "upload-intent", "tx_id": "tx-done", "object_key": "k1", "expected_stored_bytes": 10, "members": [{"rel_path":"a","sha256":"00","bytes":10,"encoding":"identity"}]}),
+                serde_json::json!({"at": now_str, "op": "upload-commit", "tx_id": "tx-done"}),
+                serde_json::json!({"at": now_str, "op": "upload-intent", "tx_id": "tx-open", "object_key": "k2", "expected_stored_bytes": 20, "members": [{"rel_path":"b","sha256":"11","bytes":20,"encoding":"identity"}]}),
+                serde_json::json!({"at": "2020-01-01T00:00:00Z", "op": "fetch", "path": "old_fetch.bin"}),
+                serde_json::json!({"at": now_str, "op": "fetch", "path": "fresh_fetch.bin"}),
+            ],
+        )
+        .unwrap();
+
+        let dry = compact_journal(&j, 24.0, now_ep, true).unwrap();
+        assert_eq!(dry.kept_lines, 2);
+        assert_eq!(dry.dropped_lines, 3);
+
+        let done = compact_journal(&j, 24.0, now_ep, false).unwrap();
+        assert_eq!(done.kept_lines, 2);
+        assert_eq!(done.dropped_lines, 3);
+        assert!(done.after_bytes < done.before_bytes);
+
+        let pending = pending_upload_intents(&j).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tx_id, "tx-open");
+        let fetches = recent_fetches(&j, 24.0, now_ep);
+        assert!(fetches.contains("fresh_fetch.bin"));
+        assert!(!fetches.contains("old_fetch.bin"));
     }
 }

@@ -17,7 +17,8 @@
     - src/stub.rs:   unique_stub_tmp_path, write_unique_stub_tmp_at (+ sync_all),
                      append_journal, reconcile_journal (validates stub sha256/key
                      before commit; uses place_file_no_clobber on rollback),
-                     pending_upload_intents
+                     pending_upload_intents, pending_multipart_aborts,
+                     compact_journal (drops only committed/rolled-back/resolved records)
     - src/main.rs:   Cmd::Reconcile (acquires write.lock + checks STOP)
 
   Bounds:
@@ -349,6 +350,17 @@ UserWriteNewContent(f) ==
     /\ UNCHANGED <<upload_intents, intent_policy, remote, remote_idx, mp_orphan, staged, tmp_stub, stub,
                    wal, wal_members, w_pc, p_pc, p_file, clobbered>>
 
+\* Crash-safe streaming WAL compaction (src/stub.rs: compact_journal) runs under write.lock
+\* and drops only committed/rolled-back/resolved records while preserving all uncommitted
+\* offload-prepare, upload-intent, and multipart-abort-failed entries.
+CompactJournal ==
+    /\ w_pc \in {"done", "crashed", "recovered"}
+    /\ wal \in {"committed", "rolled_back"}
+    /\ wal' = "none"
+    /\ wal_members' = {}
+    /\ UNCHANGED <<upload_intents, intent_policy, remote, remote_idx, mp_orphan, local_file,
+                   staged, tmp_stub, stub, w_pc, p_pc, p_file, clobbered>>
+
 Terminated ==
     /\ w_pc \in {"done", "recovered"}
     /\ p_pc \in {"idle", "done"}
@@ -371,6 +383,7 @@ Next ==
     \/ EvictWalCommit
     \/ WriterCrash
     \/ ReconcileJournal
+    \/ CompactJournal
     \/ \E f \in Files : PullStart(f)
     \/ PullFinish
     \/ \E f \in Files : UserWriteNewContent(f)

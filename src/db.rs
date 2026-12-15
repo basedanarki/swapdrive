@@ -1,7 +1,15 @@
+use crate::catalog::{
+    decode_blob_page, decode_ct_pack, decode_mt_pack, decode_sha256_hex, iso_to_epoch,
+    sha256_prefix_i64, CatalogObject, ContentTree, MetaTree, PackedBlob,
+    AUTO_COMPACT_BLOBS_HOT_THRESHOLD, AUTO_COMPACT_MIRROR_HOT_THRESHOLD, BLOB_PAGE_SIZE,
+    CATALOG_SCHEMA_VERSION, V2_SCHEMA_SQL,
+};
 use crate::stub::now_iso;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -79,8 +87,31 @@ pub struct MirrorRecord {
     pub synced_at: String,
 }
 
+#[derive(Default)]
+struct V2Cache {
+    objects_loaded: bool,
+    objects_by_id: HashMap<i64, CatalogObject>,
+    blob_pages: HashMap<i64, Vec<PackedBlob>>,
+    ct_packs: HashMap<i64, Vec<ContentTree>>,
+    mt_packs: HashMap<i64, Vec<MetaTree>>,
+}
+
+impl V2Cache {
+    const MAX_CACHED_BLOB_PAGES: usize = 64;
+    const MAX_CACHED_TREE_PACKS: usize = 32;
+
+    fn clear_objects(&mut self) {
+        self.objects_loaded = false;
+        self.objects_by_id.clear();
+    }
+}
+
 pub struct StateDb {
     conn: Connection,
+    schema_version: i64,
+    packed_blob_count: i64,
+    root_ct_id: u32,
+    root_mt_id: u32,
     has_pack_cols: bool,
     has_gdrive_profile_col: bool,
     has_storage_class_col: bool,
@@ -88,6 +119,7 @@ pub struct StateDb {
     has_mirror_profile_col: bool,
     has_mirror_storage_class_col: bool,
     has_rollup_tables: bool,
+    v2_cache: RefCell<V2Cache>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,8 +157,8 @@ pub struct TrafficSummary {
     pub get_ops_30d: u64,
 }
 
-fn table_columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return out;
     };
@@ -151,6 +183,48 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
     found
 }
 
+fn detect_schema_version(conn: &Connection) -> i64 {
+    let uv: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if uv >= CATALOG_SCHEMA_VERSION {
+        return uv;
+    }
+    let has_v2: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objects'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_v2 > 0 {
+        return CATALOG_SCHEMA_VERSION;
+    }
+    let has_v1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='remote_index'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_v1 > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn read_meta_i64(conn: &Connection, key: &str) -> i64 {
+    conn.query_row(
+        "SELECT value FROM catalog_meta WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(0)
+}
+
 impl StateDb {
     pub fn db_path(state_dir: &Path) -> std::path::PathBuf {
         let primary = state_dir.join("swapdrive.sqlite");
@@ -168,6 +242,10 @@ impl StateDb {
         state_dir.join("swapdrive.sqlite").is_file() || state_dir.join("cold.sqlite").is_file()
     }
 
+    pub fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
     pub fn open(state_dir: &Path) -> Result<Self> {
         fs::create_dir_all(state_dir)
             .with_context(|| format!("failed creating state dir {}", state_dir.display()))?;
@@ -175,6 +253,48 @@ impl StateDb {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("failed opening sqlite db {}", db_path.display()))?;
         conn.busy_timeout(Duration::from_secs(30))?;
+
+        let detected = detect_schema_version(&conn);
+        if detected == 0 || detected >= CATALOG_SCHEMA_VERSION {
+            // Brand-new database or existing compact v2 database: initialize/verify v2 schema.
+            conn.execute_batch(V2_SCHEMA_SQL)?;
+            if detected == 0 {
+                for (k, v) in [
+                    ("schema_version", CATALOG_SCHEMA_VERSION.to_string()),
+                    ("root_ct_id", "0".to_string()),
+                    ("root_mt_id", "0".to_string()),
+                    ("packed_blob_count", "0".to_string()),
+                    ("mirror_tree_count", "0".to_string()),
+                    ("total_packed_entries", "0".to_string()),
+                    ("unique_pack_objects", "0".to_string()),
+                ] {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES (?1, ?2)",
+                        params![k, v],
+                    );
+                }
+            }
+            let packed_blob_count = read_meta_i64(&conn, "packed_blob_count");
+            let root_ct_id = read_meta_i64(&conn, "root_ct_id").max(0) as u32;
+            let root_mt_id = read_meta_i64(&conn, "root_mt_id").max(0) as u32;
+            return Ok(Self {
+                conn,
+                schema_version: CATALOG_SCHEMA_VERSION,
+                packed_blob_count,
+                root_ct_id,
+                root_mt_id,
+                has_pack_cols: true,
+                has_gdrive_profile_col: true,
+                has_storage_class_col: true,
+                has_mirror_table: true,
+                has_mirror_profile_col: true,
+                has_mirror_storage_class_col: true,
+                has_rollup_tables: true,
+                v2_cache: RefCell::new(V2Cache::default()),
+            });
+        }
+
+        // Legacy v1 SQLite database: keep 100% compatible until compacted/upgraded to v2.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -191,31 +311,6 @@ impl StateDb {
                  is_sqlite INTEGER NOT NULL DEFAULT 0,
                  updated_at TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_hash_sha256 ON hash_index(sha256);
-
-             CREATE TABLE IF NOT EXISTS remote_index (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 object_key TEXT NOT NULL,
-                 rel_path TEXT,
-                 sha256 TEXT NOT NULL,
-                 blake3 TEXT,
-                 bytes INTEGER NOT NULL,
-                 stored_bytes INTEGER NOT NULL,
-                 encoding TEXT NOT NULL,
-                 member TEXT NOT NULL DEFAULT '',
-                 pack_sha256 TEXT,
-                 pack_offset INTEGER,
-                 pack_length INTEGER,
-                 pack_codec TEXT,
-                 gdrive_profile TEXT,
-                 storage_class TEXT,
-                 verified_at TEXT NOT NULL,
-                 verify_mode TEXT NOT NULL,
-                 UNIQUE(object_key, member)
-             );
-             CREATE INDEX IF NOT EXISTS idx_remote_sha256 ON remote_index(sha256);
-             CREATE INDEX IF NOT EXISTS idx_remote_rel_path ON remote_index(rel_path);
-
              CREATE TABLE IF NOT EXISTS pins (
                  id TEXT PRIMARY KEY,
                  path TEXT NOT NULL,
@@ -225,14 +320,12 @@ impl StateDb {
                  expires_at TEXT NOT NULL,
                  bytes INTEGER NOT NULL DEFAULT 0
              );
-
              CREATE TABLE IF NOT EXISTS bench_runs (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  at TEXT NOT NULL,
                  suite TEXT NOT NULL,
                  payload_json TEXT NOT NULL
              );
-
              CREATE TABLE IF NOT EXISTS mirror_index (
                  rel_path TEXT PRIMARY KEY,
                  sha256 TEXT NOT NULL,
@@ -248,9 +341,7 @@ impl StateDb {
                  gdrive_profile TEXT,
                  storage_class TEXT,
                  synced_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_mirror_sha256 ON mirror_index(sha256);
-
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS daily_rollups (
                  day TEXT PRIMARY KEY,
                  tracked_files INTEGER NOT NULL,
@@ -259,7 +350,6 @@ impl StateDb {
                  categories_json TEXT NOT NULL,
                  provider TEXT NOT NULL DEFAULT ''
              );
-
              CREATE TABLE IF NOT EXISTS transfer_samples (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  at_epoch INTEGER NOT NULL,
@@ -271,7 +361,6 @@ impl StateDb {
              );
              CREATE INDEX IF NOT EXISTS idx_transfer_epoch ON transfer_samples(at_epoch);",
         )?;
-        // Idempotent migration for existing sqlite files predating pack_offset, gdrive_profile, or NOT NULL member.
         for sql in [
             "ALTER TABLE remote_index ADD COLUMN pack_offset INTEGER",
             "ALTER TABLE remote_index ADD COLUMN pack_length INTEGER",
@@ -281,10 +370,27 @@ impl StateDb {
             "ALTER TABLE mirror_index ADD COLUMN gdrive_profile TEXT",
             "ALTER TABLE mirror_index ADD COLUMN storage_class TEXT",
             "UPDATE remote_index SET member = '' WHERE member IS NULL",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_key_member ON remote_index(object_key, member)",
         ] {
             let _ = conn.execute(sql, []);
         }
+        // Fix duplicate unique index bug: if `remote_index` already has `sqlite_autoindex_remote_index_1`
+        // from its `UNIQUE(object_key, member)` table constraint, drop the redundant `idx_remote_key_member`.
+        let has_autoindex: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='remote_index' AND name='sqlite_autoindex_remote_index_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_autoindex > 0 {
+            let _ = conn.execute("DROP INDEX IF EXISTS idx_remote_key_member", []);
+        } else {
+            let _ = conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_key_member ON remote_index(object_key, member)",
+                [],
+            );
+        }
+
         let has_pack_cols = table_has_column(&conn, "remote_index", "pack_offset");
         let has_gdrive_profile_col = table_has_column(&conn, "remote_index", "gdrive_profile");
         let has_storage_class_col = table_has_column(&conn, "remote_index", "storage_class");
@@ -295,6 +401,10 @@ impl StateDb {
             && table_has_column(&conn, "transfer_samples", "at_epoch");
         Ok(Self {
             conn,
+            schema_version: 1,
+            packed_blob_count: 0,
+            root_ct_id: 0,
+            root_mt_id: 0,
             has_pack_cols,
             has_gdrive_profile_col,
             has_storage_class_col,
@@ -302,6 +412,7 @@ impl StateDb {
             has_mirror_profile_col,
             has_mirror_storage_class_col,
             has_rollup_tables,
+            v2_cache: RefCell::new(V2Cache::default()),
         })
     }
 
@@ -315,6 +426,35 @@ impl StateDb {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_secs(10))?;
+        let detected = detect_schema_version(&conn);
+        if detected >= CATALOG_SCHEMA_VERSION {
+            let packed_blob_count = read_meta_i64(&conn, "packed_blob_count");
+            let root_ct_id = read_meta_i64(&conn, "root_ct_id").max(0) as u32;
+            let root_mt_id = read_meta_i64(&conn, "root_mt_id").max(0) as u32;
+            let rollup_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('daily_rollups', 'transfer_samples')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            return Ok(Some(Self {
+                conn,
+                schema_version: detected,
+                packed_blob_count,
+                root_ct_id,
+                root_mt_id,
+                has_pack_cols: true,
+                has_gdrive_profile_col: true,
+                has_storage_class_col: true,
+                has_mirror_table: true,
+                has_mirror_profile_col: true,
+                has_mirror_storage_class_col: true,
+                has_rollup_tables: rollup_cnt == 2,
+                v2_cache: RefCell::new(V2Cache::default()),
+            }));
+        }
+
         let remote_cols = table_columns(&conn, "remote_index");
         let mirror_cols = table_columns(&conn, "mirror_index");
         let has_pack_cols = remote_cols.contains("pack_offset");
@@ -333,6 +473,10 @@ impl StateDb {
         let has_rollup_tables = rollup_cnt == 2;
         Ok(Some(Self {
             conn,
+            schema_version: 1,
+            packed_blob_count: 0,
+            root_ct_id: 0,
+            root_mt_id: 0,
             has_pack_cols,
             has_gdrive_profile_col,
             has_storage_class_col,
@@ -340,8 +484,388 @@ impl StateDb {
             has_mirror_profile_col,
             has_mirror_storage_class_col,
             has_rollup_tables,
+            v2_cache: RefCell::new(V2Cache::default()),
         }))
     }
+
+    /// Return `(total_blobs, blobs_hot, total_mirrors, mirror_hot)` for status & auto-compact heuristics.
+    pub fn catalog_counts(&self) -> Result<(usize, usize, usize, usize)> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let hot_blobs: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM blobs_hot", [], |r| r.get(0))
+                .unwrap_or(0);
+            let hot_mirrors: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM mirror_hot", [], |r| r.get(0))
+                .unwrap_or(0);
+            let hot_active_mirrors: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM mirror_hot WHERE deleted = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let tree_mirrors = read_meta_i64(&self.conn, "mirror_tree_count").max(0);
+            let total_blobs = (self.packed_blob_count.max(0) + hot_blobs.max(0)) as usize;
+            let total_mirrors = (tree_mirrors + hot_active_mirrors.max(0)) as usize;
+            return Ok((
+                total_blobs,
+                hot_blobs.max(0) as usize,
+                total_mirrors,
+                hot_mirrors.max(0) as usize,
+            ));
+        }
+        let r_cnt: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM remote_index", [], |r| r.get(0))
+            .unwrap_or(0);
+        let m_cnt: i64 = if self.has_mirror_table {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM mirror_index", [], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Ok((r_cnt.max(0) as usize, 0, m_cnt.max(0) as usize, 0))
+    }
+
+    pub fn needs_auto_compact(&self) -> bool {
+        if self.schema_version < CATALOG_SCHEMA_VERSION {
+            return true;
+        }
+        let Ok((_, hot_blobs, _, hot_mirrors)) = self.catalog_counts() else {
+            return false;
+        };
+        hot_blobs >= AUTO_COMPACT_BLOBS_HOT_THRESHOLD
+            || hot_mirrors >= AUTO_COMPACT_MIRROR_HOT_THRESHOLD
+    }
+
+    // ---------- V2 Internal Helpers (Cached Object Map, Blob Pages, Split Merkle Trees) ----------
+
+    fn ensure_objects_cached(&self) -> Result<()> {
+        if self.v2_cache.borrow().objects_loaded {
+            return Ok(());
+        }
+        let mut map = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT obj_id, object_key, stored_bytes, encoding, pack_sha256, pack_codec, gdrive_profile, storage_class, verify_mode
+             FROM objects",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let psha: Option<Vec<u8>> = r.get(4)?;
+            Ok(CatalogObject {
+                obj_id: r.get(0)?,
+                object_key: r.get(1)?,
+                stored_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                encoding: r.get(3)?,
+                pack_sha256: psha.map(hex::encode),
+                pack_codec: r.get(5)?,
+                gdrive_profile: r.get::<_, Option<String>>(6)?.filter(|s| !s.is_empty()),
+                storage_class: r.get::<_, Option<String>>(7)?.filter(|s| !s.is_empty()),
+                verify_mode: r.get(8)?,
+            })
+        })?;
+        for row in rows {
+            let obj = row?;
+            map.insert(obj.obj_id, obj);
+        }
+        let mut cache = self.v2_cache.borrow_mut();
+        cache.objects_by_id = map;
+        cache.objects_loaded = true;
+        Ok(())
+    }
+
+    fn get_object(&self, obj_id: i64) -> Result<Option<CatalogObject>> {
+        self.ensure_objects_cached()?;
+        Ok(self.v2_cache.borrow().objects_by_id.get(&obj_id).cloned())
+    }
+
+    fn load_blob_page_cached(&self, page_id: i64) -> Result<Option<Vec<PackedBlob>>> {
+        if let Some(hit) = self.v2_cache.borrow().blob_pages.get(&page_id) {
+            return Ok(Some(hit.clone()));
+        }
+        let raw_opt: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM blob_pages WHERE page_id = ?1",
+                params![page_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(comp) = raw_opt else {
+            return Ok(None);
+        };
+        let dec = decode_blob_page(page_id, &comp)?;
+        let mut cache = self.v2_cache.borrow_mut();
+        if cache.blob_pages.len() >= V2Cache::MAX_CACHED_BLOB_PAGES {
+            cache.blob_pages.clear();
+        }
+        cache.blob_pages.insert(page_id, dec.clone());
+        Ok(Some(dec))
+    }
+
+    fn load_hot_blob_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PackedBlob> {
+        let sha_v: Vec<u8> = r.get(1)?;
+        let mut sha256 = [0u8; 32];
+        if sha_v.len() == 32 {
+            sha256.copy_from_slice(&sha_v);
+        }
+        let b3_v: Option<Vec<u8>> = r.get(2)?;
+        let blake3 = b3_v.and_then(|v| {
+            if v.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&v);
+                Some(arr)
+            } else {
+                None
+            }
+        });
+        let member = r.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty());
+        Ok(PackedBlob {
+            blob_id: r.get(0)?,
+            sha256,
+            blake3,
+            bytes: r.get::<_, i64>(3)?.max(0) as u64,
+            obj_id: r.get(4)?,
+            member,
+            rel_path: r.get(6)?,
+            pack_offset: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+            pack_length: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+            verified_epoch: r.get(9)?,
+            verify_mode: r.get(10)?,
+            is_remote: r.get::<_, i64>(11)? != 0,
+            rel_in_mirror: false,
+        })
+    }
+
+    fn load_blob_by_id(&self, blob_id: i64) -> Result<Option<PackedBlob>> {
+        if blob_id <= 0 {
+            return Ok(None);
+        }
+        if blob_id <= self.packed_blob_count {
+            let page_id = (blob_id - 1) / (BLOB_PAGE_SIZE as i64);
+            let slot = ((blob_id - 1) % (BLOB_PAGE_SIZE as i64)) as usize;
+            if let Some(page) = self.load_blob_page_cached(page_id)? {
+                return Ok(page.get(slot).cloned());
+            }
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT blob_id, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote
+                 FROM blobs_hot WHERE blob_id = ?1",
+                params![blob_id],
+                Self::load_hot_blob_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn load_ct_node(&self, ct_id: u32) -> Result<Option<ContentTree>> {
+        if ct_id == 0 {
+            return Ok(None);
+        }
+        let target = ct_id as i64;
+        // Fast check in cache
+        {
+            let cache = self.v2_cache.borrow();
+            for (&first_id, pack) in &cache.ct_packs {
+                if target >= first_id && target < first_id + (pack.len() as i64) {
+                    return Ok(Some(pack[(target - first_id) as usize].clone()));
+                }
+            }
+        }
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT first_ct_id, payload FROM ct_packs WHERE first_ct_id <= ?1 ORDER BY first_ct_id DESC LIMIT 1",
+                params![target],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((first_id, comp)) = row else {
+            return Ok(None);
+        };
+        let pack = decode_ct_pack(&comp)?;
+        let slot = (target - first_id) as usize;
+        let result = pack.get(slot).cloned();
+        let mut cache = self.v2_cache.borrow_mut();
+        if cache.ct_packs.len() >= V2Cache::MAX_CACHED_TREE_PACKS {
+            cache.ct_packs.clear();
+        }
+        cache.ct_packs.insert(first_id, pack);
+        Ok(result)
+    }
+
+    fn load_mt_node(&self, mt_id: u32) -> Result<Option<MetaTree>> {
+        if mt_id == 0 {
+            return Ok(None);
+        }
+        let target = mt_id as i64;
+        {
+            let cache = self.v2_cache.borrow();
+            for (&first_id, pack) in &cache.mt_packs {
+                if target >= first_id && target < first_id + (pack.len() as i64) {
+                    return Ok(Some(pack[(target - first_id) as usize].clone()));
+                }
+            }
+        }
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT first_mt_id, payload FROM mt_packs WHERE first_mt_id <= ?1 ORDER BY first_mt_id DESC LIMIT 1",
+                params![target],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((first_id, comp)) = row else {
+            return Ok(None);
+        };
+        let pack = decode_mt_pack(&comp)?;
+        let slot = (target - first_id) as usize;
+        let result = pack.get(slot).cloned();
+        let mut cache = self.v2_cache.borrow_mut();
+        if cache.mt_packs.len() >= V2Cache::MAX_CACHED_TREE_PACKS {
+            cache.mt_packs.clear();
+        }
+        cache.mt_packs.insert(first_id, pack);
+        Ok(result)
+    }
+
+    fn find_mirror_in_merkle(&self, rel_path: &str) -> Result<Option<(i64, i64, u32, i64)>> {
+        if self.root_ct_id == 0 || self.root_mt_id == 0 || rel_path.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        let mut ct_id = self.root_ct_id;
+        let mut mt_id = self.root_mt_id;
+        for &comp in &parts[..parts.len() - 1] {
+            let Some(ct) = self.load_ct_node(ct_id)? else {
+                return Ok(None);
+            };
+            let Ok(idx) = ct.subdirs.binary_search_by(|(name, _)| name.as_str().cmp(comp)) else {
+                return Ok(None);
+            };
+            let Some(mt) = self.load_mt_node(mt_id)? else {
+                return Ok(None);
+            };
+            ct_id = ct.subdirs[idx].1;
+            mt_id = *mt.child_mt_ids.get(idx).unwrap_or(&0);
+            if ct_id == 0 || mt_id == 0 {
+                return Ok(None);
+            }
+        }
+        let leaf = parts[parts.len() - 1];
+        let Some(ct) = self.load_ct_node(ct_id)? else {
+            return Ok(None);
+        };
+        let Ok(idx) = ct.files.binary_search_by(|(name, _, _)| name.as_str().cmp(leaf)) else {
+            return Ok(None);
+        };
+        let Some(mt) = self.load_mt_node(mt_id)? else {
+            return Ok(None);
+        };
+        let (_, blob_id, mode) = &ct.files[idx];
+        let mtime_ns = *mt.mtime_ns.get(idx).unwrap_or(&0);
+        let synced_ep = *mt.synced_epoch.get(idx).unwrap_or(&0);
+        Ok(Some((*blob_id, mtime_ns, *mode, synced_ep)))
+    }
+
+    fn walk_merkle_all<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(String, i64, i64, u32, i64) -> Result<()>,
+    {
+        if self.root_ct_id == 0 || self.root_mt_id == 0 {
+            return Ok(());
+        }
+        // Load all ct_packs and mt_packs once in RAM for fast full-tree traversal (zero repeated queries).
+        let mut all_ct: Vec<ContentTree> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT payload FROM ct_packs ORDER BY first_ct_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let comp: Vec<u8> = r.get(0)?;
+                all_ct.extend(decode_ct_pack(&comp)?);
+            }
+        }
+        let mut all_mt: Vec<MetaTree> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT payload FROM mt_packs ORDER BY first_mt_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let comp: Vec<u8> = r.get(0)?;
+                all_mt.extend(decode_mt_pack(&comp)?);
+            }
+        }
+
+        // Iterative DFS stack: (prefix, ct_id, mt_id)
+        let mut stack: Vec<(String, u32, u32)> = vec![(String::new(), self.root_ct_id, self.root_mt_id)];
+        while let Some((prefix, ct_id, mt_id)) = stack.pop() {
+            if ct_id == 0 || mt_id == 0 {
+                continue;
+            }
+            let Some(ct) = all_ct.get((ct_id - 1) as usize) else {
+                continue;
+            };
+            let Some(mt) = all_mt.get((mt_id - 1) as usize) else {
+                continue;
+            };
+            // Push subdirs in reverse so DFS pops them in sorted ascending order.
+            for idx in (0..ct.subdirs.len()).rev() {
+                let (ref dname, child_ct) = ct.subdirs[idx];
+                let child_mt = *mt.child_mt_ids.get(idx).unwrap_or(&0);
+                let child_pfx = if prefix.is_empty() {
+                    dname.clone()
+                } else {
+                    format!("{prefix}/{dname}")
+                };
+                stack.push((child_pfx, child_ct, child_mt));
+            }
+            for (idx, (fname, blob_id, mode)) in ct.files.iter().enumerate() {
+                let mtime_ns = *mt.mtime_ns.get(idx).unwrap_or(&0);
+                let synced_ep = *mt.synced_epoch.get(idx).unwrap_or(&0);
+                let rel = if prefix.is_empty() {
+                    fname.clone()
+                } else {
+                    format!("{prefix}/{fname}")
+                };
+                visit(rel, *blob_id, mtime_ns, *mode, synced_ep)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_all_v2_blobs_map(&self) -> Result<Vec<PackedBlob>> {
+        let mut packed: Vec<PackedBlob> = Vec::with_capacity(self.packed_blob_count.max(0) as usize);
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let pid: i64 = r.get(0)?;
+                let comp: Vec<u8> = r.get(1)?;
+                packed.extend(decode_blob_page(pid, &comp)?);
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT blob_id, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote
+             FROM blobs_hot ORDER BY blob_id",
+        )?;
+        let hot: Vec<PackedBlob> = stmt
+            .query_map([], Self::load_hot_blob_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        packed.extend(hot);
+        Ok(packed)
+    }
+
+    // ---------- Public Hash Index API ----------
 
     pub fn load_all_hashes(&self) -> Result<Vec<HashRecord>> {
         let mut stmt = self.conn.prepare(
@@ -404,10 +928,97 @@ impl StateDb {
         Ok(())
     }
 
+    // ---------- Public Remote Index API (Dual v1 / v2) ----------
+
     pub fn upsert_remotes(&mut self, records: &[RemoteRecord]) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let tx = self.conn.transaction()?;
+            {
+                let mut upsert_obj = tx.prepare(
+                    "INSERT INTO objects(object_key, stored_bytes, encoding, pack_sha256, pack_codec, gdrive_profile, storage_class, verify_mode)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(object_key) DO UPDATE SET
+                       stored_bytes = MAX(objects.stored_bytes, excluded.stored_bytes),
+                       encoding = excluded.encoding,
+                       pack_sha256 = COALESCE(excluded.pack_sha256, objects.pack_sha256),
+                       pack_codec = COALESCE(excluded.pack_codec, objects.pack_codec),
+                       gdrive_profile = COALESCE(excluded.gdrive_profile, objects.gdrive_profile),
+                       storage_class = COALESCE(excluded.storage_class, objects.storage_class),
+                       verify_mode = excluded.verify_mode",
+                )?;
+                let mut sel_obj = tx.prepare("SELECT obj_id FROM objects WHERE object_key = ?1")?;
+                let mut ins_blob = tx.prepare(
+                    "INSERT INTO blobs_hot(sha_prefix, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)
+                     ON CONFLICT(obj_id, member) DO UPDATE SET
+                       sha_prefix = excluded.sha_prefix,
+                       sha256 = excluded.sha256,
+                       blake3 = excluded.blake3,
+                       bytes = excluded.bytes,
+                       rel_path = excluded.rel_path,
+                       pack_offset = excluded.pack_offset,
+                       pack_length = excluded.pack_length,
+                       verified_epoch = excluded.verified_epoch,
+                       verify_mode = excluded.verify_mode,
+                       is_remote = 1",
+                )?;
+                let mut local_oid_cache: HashMap<String, i64> = HashMap::new();
+                for rec in records {
+                    let oid = if let Some(&id) = local_oid_cache.get(&rec.object_key) {
+                        id
+                    } else {
+                        let psha = rec
+                            .pack_sha256
+                            .as_deref()
+                            .and_then(|s| decode_sha256_hex(s).ok())
+                            .map(|b| b.to_vec());
+                        upsert_obj.execute(params![
+                            rec.object_key,
+                            rec.stored_bytes as i64,
+                            rec.encoding,
+                            psha,
+                            rec.pack_codec,
+                            rec.gdrive_profile,
+                            rec.storage_class,
+                            rec.verify_mode,
+                        ])?;
+                        let id: i64 =
+                            sel_obj.query_row(params![rec.object_key], |r| r.get(0))?;
+                        local_oid_cache.insert(rec.object_key.clone(), id);
+                        id
+                    };
+                    let sha_bytes = decode_sha256_hex(&rec.sha256)?;
+                    let sha_pfx = sha256_prefix_i64(&sha_bytes);
+                    let b3_bytes = rec
+                        .blake3
+                        .as_deref()
+                        .and_then(|s| decode_sha256_hex(s).ok())
+                        .map(|b| b.to_vec());
+                    let member_key = rec.member.as_deref().unwrap_or("");
+                    ins_blob.execute(params![
+                        sha_pfx,
+                        sha_bytes.as_slice(),
+                        b3_bytes,
+                        rec.bytes as i64,
+                        oid,
+                        member_key,
+                        rec.rel_path,
+                        rec.pack_offset.map(|v| v as i64),
+                        rec.pack_length.map(|v| v as i64),
+                        iso_to_epoch(&rec.verified_at),
+                        rec.verify_mode,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            self.v2_cache.borrow_mut().clear_objects();
+            return Ok(());
+        }
+
+        // Legacy v1 path
         let tx = self.conn.transaction()?;
         {
             let mut ins = tx.prepare(
@@ -459,6 +1070,62 @@ impl StateDb {
         &self,
         norm: &str,
     ) -> Result<Option<(String, Option<String>)>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            // 1. Direct match on `objects.object_key` (O(1) on tiny `objects` table).
+            if let Some(hit) = self
+                .conn
+                .query_row(
+                    "SELECT object_key, gdrive_profile FROM objects WHERE object_key = ?1 LIMIT 1",
+                    params![norm],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+                        ))
+                    },
+                )
+                .optional()?
+            {
+                return Ok(Some(hit));
+            }
+            // 2. Direct match on `blobs_hot.rel_path` (indexed).
+            if let Some(oid) = self
+                .conn
+                .query_row(
+                    "SELECT obj_id FROM blobs_hot WHERE rel_path = ?1 AND is_remote = 1 ORDER BY blob_id DESC LIMIT 1",
+                    params![norm],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                if let Some(obj) = self.get_object(oid)? {
+                    return Ok(Some((obj.object_key, obj.gdrive_profile)));
+                }
+            }
+            // 3. Fast O(depth) check via mirror Merkle tree / mirror_hot.
+            if let Some(m) = self.find_mirror(norm)? {
+                return Ok(Some((m.object_key, m.gdrive_profile)));
+            }
+            // 4. Fallback scan of packed blob_pages for non-mirrored offloaded rel_path.
+            let mut stmt = self
+                .conn
+                .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id DESC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let pid: i64 = r.get(0)?;
+                let comp: Vec<u8> = r.get(1)?;
+                let page = decode_blob_page(pid, &comp)?;
+                for b in page.iter().rev() {
+                    if b.is_remote && b.rel_path.as_deref() == Some(norm) {
+                        if let Some(obj) = self.get_object(b.obj_id)? {
+                            return Ok(Some((obj.object_key, obj.gdrive_profile)));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
         let prof_col = if self.has_gdrive_profile_col {
             "gdrive_profile"
         } else {
@@ -503,6 +1170,82 @@ impl StateDb {
         sha256: &str,
         require_exact_path: bool,
     ) -> Result<Option<RemoteRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let Ok(sha_bytes) = decode_sha256_hex(sha256) else {
+                return Ok(None);
+            };
+            let pfx = sha256_prefix_i64(&sha_bytes);
+
+            // Gather candidate blobs matching 64-bit prefix & exact 256-bit SHA-256 (hot first, then packed DESC).
+            let mut candidates: Vec<PackedBlob> = Vec::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT blob_id, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote
+                     FROM blobs_hot WHERE sha_prefix = ?1 AND is_remote = 1 ORDER BY blob_id DESC",
+                )?;
+                let rows = stmt.query_map(params![pfx], Self::load_hot_blob_row)?;
+                for row in rows {
+                    let b = row?;
+                    if b.sha256 == sha_bytes {
+                        candidates.push(b);
+                    }
+                }
+            }
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT blob_id FROM blob_sha_idx WHERE sha_prefix = ?1 ORDER BY blob_id DESC",
+                )?;
+                let bids: Vec<i64> = stmt
+                    .query_map(params![pfx], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for bid in bids {
+                    if let Some(b) = self.load_blob_by_id(bid)? {
+                        if b.is_remote && b.sha256 == sha_bytes {
+                            candidates.push(b);
+                        }
+                    }
+                }
+            }
+
+            // Prefer exact `rel_path` match first (preserving v1 precedence).
+            if let Some(exact) = candidates
+                .iter()
+                .find(|b| b.rel_path.as_deref() == Some(rel_path))
+            {
+                if let Some(obj) = self.get_object(exact.obj_id)? {
+                    return Ok(Some(exact.to_remote_record(&obj)));
+                }
+            }
+            // If `rel_path` was elided from `blob_pages` because it lives in the Merkle mirror tree,
+            // verify the exact path in O(depth) via `find_mirror`.
+            if candidates.iter().any(|b| b.rel_in_mirror) {
+                if let Some(m) = self.find_mirror(rel_path)? {
+                    if m.sha256 == sha256 {
+                        if let Some(matched) = candidates.iter().find(|b| {
+                            b.rel_in_mirror
+                                && b.pack_offset == m.pack_offset
+                                && b.pack_length == m.pack_length
+                        }) {
+                            if let Some(obj) = self.get_object(matched.obj_id)? {
+                                let mut rec = matched.to_remote_record(&obj);
+                                rec.rel_path = Some(rel_path.to_string());
+                                return Ok(Some(rec));
+                            }
+                        }
+                    }
+                }
+            }
+            if require_exact_path {
+                return Ok(None);
+            }
+            if let Some(any) = candidates.first() {
+                if let Some(obj) = self.get_object(any.obj_id)? {
+                    return Ok(Some(any.to_remote_record(&obj)));
+                }
+            }
+            return Ok(None);
+        }
+
         let cols = self.remote_select_cols();
         let by_path = self
             .conn
@@ -530,6 +1273,15 @@ impl StateDb {
     }
 
     pub fn load_all_remotes(&self) -> Result<Vec<RemoteRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let mut out = self.load_all_remotes_by_id()?;
+            out.sort_by(|a, b| {
+                let ka = a.rel_path.as_deref().unwrap_or(&a.object_key);
+                let kb = b.rel_path.as_deref().unwrap_or(&b.object_key);
+                ka.cmp(kb)
+            });
+            return Ok(out);
+        }
         let cols = self.remote_select_cols();
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {cols} FROM remote_index ORDER BY COALESCE(rel_path, object_key)"
@@ -538,9 +1290,111 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Fast sequential primary-key scan of `remote_index` (avoids SQLite temp B-tree sort under
+    /// Fast sequential primary-key scan of remote blobs (avoids SQLite temp B-tree sort under
     /// 132+ concurrent readers) preserving row insertion order (`ORDER BY id`).
     pub fn load_all_remotes_by_id(&self) -> Result<Vec<RemoteRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            self.ensure_objects_cached()?;
+            let cache = self.v2_cache.borrow();
+            let hot_rows: Vec<PackedBlob> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT blob_id, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote
+                     FROM blobs_hot WHERE is_remote = 1 ORDER BY blob_id",
+                )?;
+                let rows = stmt.query_map([], Self::load_hot_blob_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let hot_override: HashSet<(i64, String)> = if hot_rows.is_empty() {
+                HashSet::new()
+            } else {
+                hot_rows
+                    .iter()
+                    .map(|b| (b.obj_id, b.member.clone().unwrap_or_default()))
+                    .collect()
+            };
+
+            let mut out: Vec<RemoteRecord> =
+                Vec::with_capacity((self.packed_blob_count.max(0) as usize) + hot_rows.len());
+            let mut need_mirror_rel: Vec<(usize, i64)> = Vec::new();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let pid: i64 = r.get(0)?;
+                    let comp: Vec<u8> = r.get(1)?;
+                    for b in decode_blob_page(pid, &comp)? {
+                        if !b.is_remote {
+                            continue;
+                        }
+                        if !hot_override.is_empty()
+                            && hot_override.contains(&(b.obj_id, b.member.clone().unwrap_or_default()))
+                        {
+                            continue;
+                        }
+                        if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                            let idx = out.len();
+                            if b.rel_in_mirror && b.rel_path.is_none() {
+                                need_mirror_rel.push((idx, b.blob_id));
+                            }
+                            out.push(b.to_remote_record(obj));
+                        }
+                    }
+                }
+            }
+            drop(cache);
+            if !need_mirror_rel.is_empty() {
+                // Collect live mirror_hot tombstones/overrides so deleted paths aren't assigned.
+                let mut deleted_paths: HashSet<String> = HashSet::new();
+                let mut hot_paths_by_bid: HashMap<i64, String> = HashMap::new();
+                {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT rel_path, blob_id, deleted FROM mirror_hot")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let rel: String = r.get(0)?;
+                        let bid: i64 = r.get(1)?;
+                        let del: i64 = r.get(2)?;
+                        if del != 0 {
+                            deleted_paths.insert(rel);
+                        } else {
+                            hot_paths_by_bid.entry(bid).or_insert(rel);
+                        }
+                    }
+                }
+                let mut wanted: HashMap<i64, Vec<usize>> =
+                    HashMap::with_capacity(need_mirror_rel.len());
+                for (idx, bid) in need_mirror_rel {
+                    if let Some(hp) = hot_paths_by_bid.get(&bid) {
+                        out[idx].rel_path = Some(hp.clone());
+                    } else {
+                        wanted.entry(bid).or_default().push(idx);
+                    }
+                }
+                if !wanted.is_empty() {
+                    self.walk_merkle_all(|rel, blob_id, _, _, _| {
+                        if wanted.contains_key(&blob_id) && !deleted_paths.contains(&rel) {
+                            if let Some(idxs) = wanted.remove(&blob_id) {
+                                for idx in idxs {
+                                    out[idx].rel_path = Some(rel.clone());
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            let cache = self.v2_cache.borrow();
+            for b in hot_rows {
+                if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                    out.push(b.to_remote_record(obj));
+                }
+            }
+            return Ok(out);
+        }
+
         let cols = self.remote_select_cols();
         let mut stmt = self
             .conn
@@ -549,9 +1403,44 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Load only `mirror_index` rows whose `rel_path` is not already present in `remote_index`
-    /// (uses `idx_remote_rel_path` inside SQLite, avoiding redundant allocations for non-dedup rows).
+    /// Load only `mirror` rows whose `rel_path` is not already present in remote blobs.
     pub fn load_mirrors_missing_from_remotes(&self) -> Result<Vec<MirrorRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let mut remote_paths: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let pid: i64 = r.get(0)?;
+                    let comp: Vec<u8> = r.get(1)?;
+                    for b in decode_blob_page(pid, &comp)? {
+                        if b.is_remote {
+                            if let Some(rp) = b.rel_path {
+                                remote_paths.insert(rp);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT rel_path FROM blobs_hot WHERE is_remote = 1 AND rel_path IS NOT NULL")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let rp: String = r.get(0)?;
+                    remote_paths.insert(rp);
+                }
+            }
+            let all_mirrors = self.load_all_mirrors()?;
+            return Ok(all_mirrors
+                .into_iter()
+                .filter(|m| !remote_paths.contains(&m.rel_path))
+                .collect());
+        }
+
         if !self.has_mirror_table {
             return Ok(Vec::new());
         }
@@ -565,6 +1454,43 @@ impl StateDb {
     }
 
     pub fn remote_summary(&self) -> Result<(u64, u64)> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            // Only count objects that have at least one remote blob (or if packed/hot is all remote).
+            // Fast O(1) when all objects are remote (common case), exact when mirror-only objects exist.
+            let has_non_remote_hot: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM blobs_hot WHERE is_remote = 0 LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if has_non_remote_hot == 0 && self.packed_blob_count >= 0 {
+                // Fast check if any object has verify_mode = 'mirror' (mirror-only synthetic object).
+                let (cnt, bytes): (i64, i64) = self.conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(stored_bytes), 0) FROM objects WHERE verify_mode != 'mirror'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                return Ok((cnt.max(0) as u64, bytes.max(0) as u64));
+            }
+            let mut obj_ids: HashSet<i64> = HashSet::new();
+            for b in self.load_all_v2_blobs_map()? {
+                if b.is_remote {
+                    obj_ids.insert(b.obj_id);
+                }
+            }
+            self.ensure_objects_cached()?;
+            let cache = self.v2_cache.borrow();
+            let mut sum = 0u64;
+            for oid in &obj_ids {
+                if let Some(o) = cache.objects_by_id.get(oid) {
+                    sum = sum.saturating_add(o.stored_bytes);
+                }
+            }
+            return Ok((obj_ids.len() as u64, sum));
+        }
+
         let (cnt, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(DISTINCT object_key), COALESCE(SUM(stored), 0)
              FROM (SELECT object_key, MAX(stored_bytes) AS stored FROM remote_index GROUP BY object_key)",
@@ -574,14 +1500,17 @@ impl StateDb {
         Ok((cnt.max(0) as u64, bytes.max(0) as u64))
     }
 
-    pub fn stored_bytes_for_keys(&self, keys: &[String]) -> Result<std::collections::HashMap<String, u64>> {
-        let mut out = std::collections::HashMap::new();
+    pub fn stored_bytes_for_keys(&self, keys: &[String]) -> Result<HashMap<String, u64>> {
+        let mut out = HashMap::new();
         if keys.is_empty() {
             return Ok(out);
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT stored_bytes FROM remote_index WHERE object_key = ?1 LIMIT 1",
-        )?;
+        let sql = if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            "SELECT stored_bytes FROM objects WHERE object_key = ?1 LIMIT 1"
+        } else {
+            "SELECT stored_bytes FROM remote_index WHERE object_key = ?1 LIMIT 1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         for k in keys {
             if let Some(sz) = stmt.query_row(params![k], |r| r.get::<_, i64>(0)).optional()? {
                 if sz > 0 {
@@ -612,6 +1541,8 @@ impl StateDb {
             verify_mode: r.get(15)?,
         })
     }
+
+    // ---------- Public Pins API ----------
 
     pub fn pin_add(&self, pin: &PinRecord) -> Result<()> {
         self.conn.execute(
@@ -670,6 +1601,8 @@ impl StateDb {
         Ok(rows)
     }
 
+    // ---------- Public Mirror Index API (Dual v1 / v2 LSM+Merkle) ----------
+
     fn mirror_select_cols(&self) -> String {
         let prof = if self.has_mirror_profile_col {
             "gdrive_profile"
@@ -690,6 +1623,147 @@ impl StateDb {
         if records.is_empty() || !self.has_mirror_table {
             return Ok(());
         }
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let tx = self.conn.transaction()?;
+            {
+                let mut upsert_obj = tx.prepare(
+                    "INSERT INTO objects(object_key, stored_bytes, encoding, pack_sha256, pack_codec, gdrive_profile, storage_class, verify_mode)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 'mirror')
+                     ON CONFLICT(object_key) DO UPDATE SET
+                       pack_codec = COALESCE(objects.pack_codec, excluded.pack_codec),
+                       gdrive_profile = COALESCE(objects.gdrive_profile, excluded.gdrive_profile),
+                       storage_class = COALESCE(excluded.storage_class, objects.storage_class)",
+                )?;
+                let mut sel_obj = tx.prepare("SELECT obj_id FROM objects WHERE object_key = ?1")?;
+                let mut sel_hot_blob = tx.prepare(
+                    "SELECT blob_id FROM blobs_hot WHERE obj_id = ?1 AND member = ?2 LIMIT 1",
+                )?;
+                let mut sel_packed_sha = tx.prepare(
+                    "SELECT blob_id FROM blob_sha_idx WHERE sha_prefix = ?1",
+                )?;
+                let mut sel_page =
+                    tx.prepare("SELECT payload FROM blob_pages WHERE page_id = ?1")?;
+                let mut ins_hot_blob = tx.prepare(
+                    "INSERT INTO blobs_hot(sha_prefix, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote)
+                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL, ?6, ?7, ?8, 'mirror', 0)
+                     ON CONFLICT(obj_id, member) DO UPDATE SET
+                       pack_offset = COALESCE(blobs_hot.pack_offset, excluded.pack_offset),
+                       pack_length = COALESCE(blobs_hot.pack_length, excluded.pack_length)",
+                )?;
+                let mut upsert_m = tx.prepare(
+                    "INSERT INTO mirror_hot(rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                     ON CONFLICT(rel_path) DO UPDATE SET
+                       blob_id = excluded.blob_id,
+                       mtime_ns = excluded.mtime_ns,
+                       mode = excluded.mode,
+                       synced_epoch = excluded.synced_epoch,
+                       deleted = 0",
+                )?;
+
+                let mut oid_cache: HashMap<String, i64> = HashMap::new();
+                let mut bid_cache: HashMap<(i64, String, [u8; 32]), i64> = HashMap::new();
+                let mut local_pages: HashMap<i64, Vec<PackedBlob>> = HashMap::new();
+
+                for r in records {
+                    let oid = if let Some(&id) = oid_cache.get(&r.object_key) {
+                        id
+                    } else {
+                        upsert_obj.execute(params![
+                            r.object_key,
+                            r.pack_length.unwrap_or(r.bytes) as i64,
+                            r.encoding,
+                            r.pack_codec,
+                            r.gdrive_profile,
+                            r.storage_class,
+                        ])?;
+                        let id: i64 = sel_obj.query_row(params![r.object_key], |row| row.get(0))?;
+                        oid_cache.insert(r.object_key.clone(), id);
+                        id
+                    };
+
+                    let sha_bytes = decode_sha256_hex(&r.sha256)?;
+                    let sha_pfx = sha256_prefix_i64(&sha_bytes);
+                    let member_key = r.member.clone().unwrap_or_default();
+                    let cache_k = (oid, member_key.clone(), sha_bytes);
+
+                    let bid = if let Some(&id) = bid_cache.get(&cache_k) {
+                        id
+                    } else if let Some(hot_id) = sel_hot_blob
+                        .query_row(params![oid, &member_key], |row| row.get::<_, i64>(0))
+                        .optional()?
+                    {
+                        bid_cache.insert(cache_k, hot_id);
+                        hot_id
+                    } else {
+                        // Check existing packed blob_pages via 64-bit sha_prefix index.
+                        let mut found_packed = None;
+                        if self.packed_blob_count > 0 {
+                            let cands: Vec<i64> = sel_packed_sha
+                                .query_map(params![sha_pfx], |row| row.get(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            for cid in cands {
+                                let pid = (cid - 1) / (BLOB_PAGE_SIZE as i64);
+                                let slot = ((cid - 1) % (BLOB_PAGE_SIZE as i64)) as usize;
+                                let page = if let Some(p) = local_pages.get(&pid) {
+                                    p
+                                } else {
+                                    let comp: Vec<u8> =
+                                        sel_page.query_row(params![pid], |row| row.get(0))?;
+                                    let dec = decode_blob_page(pid, &comp)?;
+                                    if local_pages.len() >= 64 {
+                                        local_pages.clear();
+                                    }
+                                    local_pages.insert(pid, dec);
+                                    local_pages.get(&pid).unwrap()
+                                };
+                                if let Some(pb) = page.get(slot) {
+                                    if pb.sha256 == sha_bytes
+                                        && pb.obj_id == oid
+                                        && pb.member.as_deref().unwrap_or("") == member_key
+                                        && pb.pack_offset == r.pack_offset
+                                        && pb.pack_length == r.pack_length
+                                    {
+                                        found_packed = Some(pb.blob_id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let id = if let Some(pid_match) = found_packed {
+                            pid_match
+                        } else {
+                            ins_hot_blob.execute(params![
+                                sha_pfx,
+                                sha_bytes.as_slice(),
+                                r.bytes as i64,
+                                oid,
+                                &member_key,
+                                r.pack_offset.map(|v| v as i64),
+                                r.pack_length.map(|v| v as i64),
+                                iso_to_epoch(&r.synced_at),
+                            ])?;
+                            sel_hot_blob.query_row(params![oid, &member_key], |row| row.get(0))?
+                        };
+                        bid_cache.insert(cache_k, id);
+                        id
+                    };
+
+                    upsert_m.execute(params![
+                        r.rel_path,
+                        bid,
+                        r.mtime_ns,
+                        r.mode as i64,
+                        iso_to_epoch(&r.synced_at),
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            self.v2_cache.borrow_mut().clear_objects();
+            return Ok(());
+        }
+
+        // Legacy v1 path
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
@@ -734,7 +1808,174 @@ impl StateDb {
         Ok(())
     }
 
+    /// Stream every tracked mirror row without materializing a multi-million-row `Vec<MirrorRecord>`.
+    pub fn for_each_mirror<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(MirrorRecord) -> Result<()>,
+    {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            self.ensure_objects_cached()?;
+            let all_blobs = self.load_all_v2_blobs_map()?;
+            let mut blob_by_id: HashMap<i64, &PackedBlob> = HashMap::with_capacity(all_blobs.len());
+            for b in &all_blobs {
+                blob_by_id.insert(b.blob_id, b);
+            }
+            let mut hot_map: HashMap<String, Option<(i64, i64, u32, i64)>> = HashMap::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted FROM mirror_hot",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let rel: String = r.get(0)?;
+                    let del: i64 = r.get(5)?;
+                    if del != 0 {
+                        hot_map.insert(rel, None);
+                    } else {
+                        hot_map.insert(
+                            rel,
+                            Some((
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get::<_, i64>(3)?.max(0) as u32,
+                                r.get(4)?,
+                            )),
+                        );
+                    }
+                }
+            }
+            let cache = self.v2_cache.borrow();
+            let mut seen_hot: HashSet<String> = HashSet::new();
+            self.walk_merkle_all(|rel, mut blob_id, mut mtime_ns, mut mode, mut synced_ep| {
+                if let Some(ov) = hot_map.get(&rel) {
+                    seen_hot.insert(rel.clone());
+                    let Some(&(hb, hm, hmo, hse)) = ov.as_ref() else {
+                        return Ok(());
+                    };
+                    blob_id = hb;
+                    mtime_ns = hm;
+                    mode = hmo;
+                    synced_ep = hse;
+                }
+                if let Some(b) = blob_by_id.get(&blob_id) {
+                    if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                        visit(b.to_mirror_record(obj, rel, mtime_ns, mode, synced_ep))?;
+                    }
+                }
+                Ok(())
+            })?;
+            for (rel, ov) in hot_map {
+                if seen_hot.contains(&rel) {
+                    continue;
+                }
+                let Some((blob_id, mtime_ns, mode, synced_ep)) = ov else {
+                    continue;
+                };
+                if let Some(b) = blob_by_id.get(&blob_id) {
+                    if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                        visit(b.to_mirror_record(obj, rel, mtime_ns, mode, synced_ep))?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if !self.has_mirror_table {
+            return Ok(());
+        }
+        let cols = self.mirror_select_cols();
+        // No ORDER BY needed for streaming compaction (avoids massive SQLite temp B-tree sort!).
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {cols} FROM mirror_index"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rec = Self::row_to_mirror(row)?;
+            visit(rec)?;
+        }
+        Ok(())
+    }
+
     pub fn load_all_mirrors(&self) -> Result<Vec<MirrorRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            self.ensure_objects_cached()?;
+            let all_blobs = self.load_all_v2_blobs_map()?;
+            let mut blob_by_id: HashMap<i64, &PackedBlob> = HashMap::with_capacity(all_blobs.len());
+            for b in &all_blobs {
+                blob_by_id.insert(b.blob_id, b);
+            }
+
+            // Load mirror_hot overlay (deletes & updates/inserts).
+            let mut hot_map: HashMap<String, Option<(i64, i64, u32, i64)>> = HashMap::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted FROM mirror_hot",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let rel: String = r.get(0)?;
+                    let del: i64 = r.get(5)?;
+                    if del != 0 {
+                        hot_map.insert(rel, None);
+                    } else {
+                        hot_map.insert(
+                            rel,
+                            Some((
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get::<_, i64>(3)?.max(0) as u32,
+                                r.get(4)?,
+                            )),
+                        );
+                    }
+                }
+            }
+
+            let cache = self.v2_cache.borrow();
+            let mut out: Vec<MirrorRecord> = Vec::new();
+            let mut seen_hot: HashSet<String> = HashSet::new();
+
+            self.walk_merkle_all(|rel, mut blob_id, mut mtime_ns, mut mode, mut synced_ep| {
+                if let Some(ov) = hot_map.get(&rel) {
+                    seen_hot.insert(rel.clone());
+                    let Some(&(hb, hm, hmo, hse)) = ov.as_ref() else {
+                        return Ok(()); // tombstoned
+                    };
+                    blob_id = hb;
+                    mtime_ns = hm;
+                    mode = hmo;
+                    synced_ep = hse;
+                }
+                if let Some(b) = blob_by_id.get(&blob_id) {
+                    if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                        out.push(b.to_mirror_record(obj, rel, mtime_ns, mode, synced_ep));
+                    }
+                }
+                Ok(())
+            })?;
+
+            // Append newly inserted hot rows not present in Merkle tree.
+            let mut added_hot = false;
+            for (rel, ov) in hot_map {
+                if seen_hot.contains(&rel) {
+                    continue;
+                }
+                let Some((blob_id, mtime_ns, mode, synced_ep)) = ov else {
+                    continue;
+                };
+                if let Some(b) = blob_by_id.get(&blob_id) {
+                    if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                        out.push(b.to_mirror_record(obj, rel, mtime_ns, mode, synced_ep));
+                        added_hot = true;
+                    }
+                }
+            }
+            if added_hot {
+                out.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
+            return Ok(out);
+        }
+
         if !self.has_mirror_table {
             return Ok(Vec::new());
         }
@@ -747,6 +1988,39 @@ impl StateDb {
     }
 
     pub fn find_mirror(&self, rel_path: &str) -> Result<Option<MirrorRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            // 1. Check mirror_hot delta first.
+            let hot: Option<(i64, i64, i64, i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT blob_id, mtime_ns, mode, synced_epoch, deleted FROM mirror_hot WHERE rel_path = ?1",
+                    params![rel_path],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let raw = match hot {
+                Some((_, _, _, _, del)) if del != 0 => return Ok(None),
+                Some((bid, mt, mo, ep, _)) => Some((bid, mt, mo.max(0) as u32, ep)),
+                None => self.find_mirror_in_merkle(rel_path)?,
+            };
+            let Some((blob_id, mtime_ns, mode, synced_ep)) = raw else {
+                return Ok(None);
+            };
+            let Some(blob) = self.load_blob_by_id(blob_id)? else {
+                return Ok(None);
+            };
+            let Some(obj) = self.get_object(blob.obj_id)? else {
+                return Ok(None);
+            };
+            return Ok(Some(blob.to_mirror_record(
+                &obj,
+                rel_path.to_string(),
+                mtime_ns,
+                mode,
+                synced_ep,
+            )));
+        }
+
         if !self.has_mirror_table {
             return Ok(None);
         }
@@ -806,6 +2080,24 @@ impl StateDb {
     }
 
     pub fn delete_tracked_path(&mut self, rel_path: &str) -> Result<()> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let in_merkle = self.find_mirror_in_merkle(rel_path)?.is_some();
+            let tx = self.conn.transaction()?;
+            tx.execute("DELETE FROM hash_index WHERE rel_path = ?1", params![rel_path])?;
+            if in_merkle {
+                tx.execute(
+                    "INSERT INTO mirror_hot(rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted)
+                     VALUES (?1, 0, 0, 420, 0, 1)
+                     ON CONFLICT(rel_path) DO UPDATE SET deleted = 1",
+                    params![rel_path],
+                )?;
+            } else {
+                tx.execute("DELETE FROM mirror_hot WHERE rel_path = ?1", params![rel_path])?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM hash_index WHERE rel_path = ?1", params![rel_path])?;
         if self.has_mirror_table {
@@ -816,6 +2108,55 @@ impl StateDb {
     }
 
     pub fn rename_tracked_path(&mut self, old_rel: &str, new_rel: &str) -> Result<()> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let existing_hot: Option<(i64, i64, i64, i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT blob_id, mtime_ns, mode, synced_epoch, deleted FROM mirror_hot WHERE rel_path = ?1",
+                    params![old_rel],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let in_merkle_old = self.find_mirror_in_merkle(old_rel)?;
+            let src_entry = match existing_hot {
+                Some((_, _, _, _, del)) if del != 0 => None,
+                Some((bid, mt, mo, ep, _)) => Some((bid, mt, mo.max(0) as u32, ep)),
+                None => in_merkle_old,
+            };
+
+            let tx = self.conn.transaction()?;
+            tx.execute("DELETE FROM hash_index WHERE rel_path = ?1", params![new_rel])?;
+            tx.execute(
+                "UPDATE hash_index SET rel_path = ?2 WHERE rel_path = ?1",
+                params![old_rel, new_rel],
+            )?;
+            if let Some((bid, mt, mo, ep)) = src_entry {
+                tx.execute(
+                    "INSERT INTO mirror_hot(rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                     ON CONFLICT(rel_path) DO UPDATE SET
+                       blob_id = excluded.blob_id,
+                       mtime_ns = excluded.mtime_ns,
+                       mode = excluded.mode,
+                       synced_epoch = excluded.synced_epoch,
+                       deleted = 0",
+                    params![new_rel, bid, mt, mo as i64, ep],
+                )?;
+                if in_merkle_old.is_some() {
+                    tx.execute(
+                        "INSERT INTO mirror_hot(rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted)
+                         VALUES (?1, 0, 0, 420, 0, 1)
+                         ON CONFLICT(rel_path) DO UPDATE SET deleted = 1",
+                        params![old_rel],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM mirror_hot WHERE rel_path = ?1", params![old_rel])?;
+                }
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM hash_index WHERE rel_path = ?1", params![new_rel])?;
         tx.execute(
@@ -881,11 +2222,49 @@ impl StateDb {
         Ok(())
     }
 
-    /// Stream `(rel_path_opt, object_key, bytes, encoding)` from `remote_index` with O(1) memory.
+    /// Stream `(rel_path_opt, object_key, bytes, encoding)` from remote blobs with bounded memory.
     pub fn for_each_remote_shape<F>(&self, mut f: F) -> Result<()>
     where
         F: FnMut(Option<&str>, &str, u64, &str),
     {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            self.ensure_objects_cached()?;
+            let cache = self.v2_cache.borrow();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let pid: i64 = r.get(0)?;
+                    let comp: Vec<u8> = r.get(1)?;
+                    for b in decode_blob_page(pid, &comp)? {
+                        if !b.is_remote {
+                            continue;
+                        }
+                        if let Some(obj) = cache.objects_by_id.get(&b.obj_id) {
+                            f(b.rel_path.as_deref(), &obj.object_key, b.bytes, &obj.encoding);
+                        }
+                    }
+                }
+            }
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT obj_id, rel_path, bytes FROM blobs_hot WHERE is_remote = 1",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let oid: i64 = r.get(0)?;
+                    let rel: Option<String> = r.get(1)?;
+                    let sz = r.get::<_, i64>(2)?.max(0) as u64;
+                    if let Some(obj) = cache.objects_by_id.get(&oid) {
+                        f(rel.as_deref(), &obj.object_key, sz, &obj.encoding);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         let mut stmt = self
             .conn
             .prepare("SELECT rel_path, object_key, bytes, encoding FROM remote_index")?;
@@ -898,6 +2277,69 @@ impl StateDb {
             f(rel.as_deref(), &key, sz, &enc);
         }
         Ok(())
+    }
+
+    // ---------- Auxiliary Table Readers (Used by Atomic v2 Compaction) ----------
+
+    pub fn load_all_daily_rollups(&self) -> Result<Vec<DailyRollup>> {
+        if !self.has_rollup_tables {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT day, tracked_files, local_bytes, offloaded_bytes, categories_json, provider
+             FROM daily_rollups ORDER BY day ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DailyRollup {
+                day: r.get(0)?,
+                tracked_files: r.get::<_, i64>(1)?.max(0) as u64,
+                local_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                offloaded_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                categories_json: r.get(4)?,
+                provider: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_all_transfer_samples(&self) -> Result<Vec<(i64, String, String, i64, i64, i64)>> {
+        if !self.has_rollup_tables {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT at_epoch, provider, op, bytes, elapsed_ms, status_code FROM transfer_samples ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn load_all_bench_runs(&self) -> Result<Vec<(String, String, String)>> {
+        let has_bench: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bench_runs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_bench == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT at, suite, payload_json FROM bench_runs ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Persist one compact daily rollup row per calendar day (UTC `YYYY-MM-DD`).
@@ -951,8 +2393,23 @@ impl StateDb {
             .map_err(Into::into)
     }
 
-    /// O(1)-RAM SQLite summary of packed entries and distinct pack objects (avoids allocating a HashSet in RAM).
+    /// O(1)-RAM summary of packed entries and distinct pack objects.
     pub fn pack_reduction_summary(&self) -> Result<(u64, u64)> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            let base_entries = read_meta_i64(&self.conn, "total_packed_entries").max(0) as u64;
+            let (hot_entries, total_pack_objs): (i64, i64) = self.conn.query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM blobs_hot b JOIN objects o ON o.obj_id = b.obj_id WHERE b.is_remote = 1 AND o.encoding = 'pack'),
+                   (SELECT COUNT(*) FROM objects WHERE encoding = 'pack' AND verify_mode != 'mirror')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            return Ok((
+                base_entries.saturating_add(hot_entries.max(0) as u64),
+                total_pack_objs.max(0) as u64,
+            ));
+        }
+
         let (entries, unique_packs): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COUNT(DISTINCT object_key) FROM remote_index WHERE encoding = 'pack'",
             [],
