@@ -9,13 +9,13 @@ Checks the crash-safety and concurrency invariants of SwapDrive's upload, WAL ev
 
 ## Coverage record
 
-- **Sync commit:** `57eca09f13df3c273e71ab4d5f424bb7638bb1f7`
+- **Sync commit:** `6d8e6599f32057092d96ae0b4b2d6c387fa38e06`
 - **Model files:**
   - `.agents/skills/offload-durability/spec/OffloadDurability.tla`
   - `.agents/skills/offload-durability/spec/OffloadDurability.cfg`
 - **Covered Rust code:**
   - `src/engine.rs`: `acquire_read_lock`, `acquire_write_lease`, `rollback_staged`, `evict_batch_inner`, `reconcile_upload_intents` (strict `fail_conflict` refusal, streaming SHA-256 readback, `multipart-abort-failed` retry), `run_push_inner` (WAL `upload-intent` + immediate `db.upsert_remotes`), `run_pull`, `pull_one`, `pull_clone_from_verified`
-  - `src/stub.rs`: `unique_stub_tmp_path`, `write_unique_stub_tmp_at`, `append_journal`, `reconcile_journal`, `pending_upload_intents`, `pending_multipart_aborts`
+  - `src/stub.rs`: `unique_stub_tmp_path`, `write_unique_stub_tmp_at`, `append_journal`, `reconcile_journal`, `pending_upload_intents`, `pending_multipart_aborts`, `compact_journal`
   - `src/remote.rs`: `handle_already_exists` (cryptographic streaming SHA-256 readback on CAS 412), `put_multipart_create_only_s3`, `abort_multipart_by_id`
   - `src/db.rs`: `PRAGMA synchronous = FULL` on writer connections
   - `src/apfs.rs`: `place_file_no_clobber`, `place_file_no_clobber_in_dir`, `write_file_atomic_nofollow`, `copy_file_atomic_nofollow`, `fsync_dir_fd`
@@ -24,7 +24,7 @@ Checks the crash-safety and concurrency invariants of SwapDrive's upload, WAL ev
 Check whether a branch touched covered code before editing or merging:
 
 ```sh
-git diff --name-only 57eca09f13df3c273e71ab4d5f424bb7638bb1f7 -- src/engine.rs src/stub.rs src/apfs.rs src/remote.rs src/db.rs
+git diff --name-only 6d8e6599f32057092d96ae0b4b2d6c387fa38e06 -- src/engine.rs src/stub.rs src/apfs.rs src/remote.rs src/db.rs
 ```
 
 If either file changed in the functions above, confirm the TLA+ actions in `OffloadDurability.tla` still match the exact indivisible steps in Rust before trusting a run. Move the sync commit forward only after confirming the spec describes the code at the new commit.
@@ -62,7 +62,7 @@ Read every result with the pstack `/statechart` skill so invariant violations ap
 
 ## Bounds and scope
 
-- **Bounds:** Two files (`f1`, `f2`) in one batch, pre-existing stale `"v0"` and same-size spoofed `"v1_corrupt"` objects, both `"cas_idempotent"` and `"fail_conflict"` intent policies, durable `synchronous = FULL` SQLite writes, multipart orphan tracking (`mp_orphan`), one Writer lifecycle (`push` -> `evict` -> `commit`/`rollback`, or `crash` -> `reconcile`), at most one concurrent `pull` under `read.lock`, and at most one user edit during a pull. Exhaustive state space: 431 distinct states (`8 passed, 0 failed`, < 0.1s).
+- **Bounds:** Two files (`f1`, `f2`) in one batch, pre-existing stale `"v0"` and same-size spoofed `"v1_corrupt"` objects, both `"cas_idempotent"` and `"fail_conflict"` intent policies, durable `synchronous = FULL` SQLite writes, multipart orphan tracking (`mp_orphan`), WAL compaction (`CompactJournal` under `write.lock`), one Writer lifecycle (`push` -> `evict` -> `commit`/`rollback`, or `crash` -> `reconcile`), at most one concurrent `pull` under `read.lock`, and at most one user edit during a pull. Exhaustive state space: 501 distinct states (`8 passed, 0 failed`, < 0.1s).
 - **Not covered:** Filesystem symlink races (verified by descriptor-pinned `*at` tests), APFS `FICLONE` accounting math, multi-machine bucket writes, or SQLite disk corruption.
 
 ## Distinguishing a real bug from a modeling error
