@@ -19,6 +19,8 @@ pub struct HashRecord {
     pub rel_path: String,
     pub size: u64,
     pub mtime_ns: i64,
+    #[serde(default)]
+    pub ctime_ns: i64,
     pub ino: u64,
     pub dev: u64,
     pub sha256: String,
@@ -26,6 +28,21 @@ pub struct HashRecord {
     pub is_secret: bool,
     pub is_sqlite: bool,
     pub updated_at: String,
+}
+
+impl HashRecord {
+    /// Strict freshness predicate: requires size, mtime_ns, non-zero ctime_ns, ino, and dev
+    /// to ALL match so same-size edits with restored mtimes (`touch -r`, `rsync -t`, `cp -p`,
+    /// `tar -x`) never reuse a stale cached digest.
+    #[inline]
+    pub fn matches_stat(&self, size: u64, mtime_ns: i64, ctime_ns: i64, ino: u64, dev: u64) -> bool {
+        self.size == size
+            && self.mtime_ns == mtime_ns
+            && self.ctime_ns != 0
+            && self.ctime_ns == ctime_ns
+            && self.ino == ino
+            && self.dev == dev
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +123,8 @@ impl V2Cache {
     }
 }
 
+pub const REMOTE_BACKEND_META_KEY: &str = "remote_index_backend_id";
+
 pub struct StateDb {
     conn: Connection,
     schema_version: i64,
@@ -119,6 +138,7 @@ pub struct StateDb {
     has_mirror_profile_col: bool,
     has_mirror_storage_class_col: bool,
     has_rollup_tables: bool,
+    has_hash_ctime_col: bool,
     v2_cache: RefCell<V2Cache>,
 }
 
@@ -256,8 +276,29 @@ impl StateDb {
 
         let detected = detect_schema_version(&conn);
         if detected == 0 || detected >= CATALOG_SCHEMA_VERSION {
-            // Brand-new database or existing compact v2 database: initialize/verify v2 schema.
-            conn.execute_batch(V2_SCHEMA_SQL)?;
+            // Brand-new database or existing compact v2 database: run full DDL only on init/upgrade;
+            // existing v2 databases only need PRAGMAs + one ctime_ns column check.
+            let uv: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if detected == 0 || uv < CATALOG_SCHEMA_VERSION {
+                conn.execute_batch(V2_SCHEMA_SQL)?;
+            } else {
+                conn.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     PRAGMA foreign_keys = ON;",
+                )?;
+            }
+            let has_hash_ctime_col = if table_has_column(&conn, "hash_index", "ctime_ns") {
+                true
+            } else {
+                let _ = conn.execute(
+                    "ALTER TABLE hash_index ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0",
+                    [],
+                );
+                table_has_column(&conn, "hash_index", "ctime_ns")
+            };
             if detected == 0 {
                 for (k, v) in [
                     ("schema_version", CATALOG_SCHEMA_VERSION.to_string()),
@@ -290,6 +331,7 @@ impl StateDb {
                 has_mirror_profile_col: true,
                 has_mirror_storage_class_col: true,
                 has_rollup_tables: true,
+                has_hash_ctime_col,
                 v2_cache: RefCell::new(V2Cache::default()),
             });
         }
@@ -303,6 +345,7 @@ impl StateDb {
                  rel_path TEXT PRIMARY KEY,
                  size INTEGER NOT NULL,
                  mtime_ns INTEGER NOT NULL,
+                 ctime_ns INTEGER NOT NULL DEFAULT 0,
                  ino INTEGER NOT NULL,
                  dev INTEGER NOT NULL,
                  sha256 TEXT NOT NULL,
@@ -391,6 +434,13 @@ impl StateDb {
             );
         }
 
+        if !table_has_column(&conn, "hash_index", "ctime_ns") {
+            let _ = conn.execute(
+                "ALTER TABLE hash_index ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+        let has_hash_ctime_col = table_has_column(&conn, "hash_index", "ctime_ns");
         let has_pack_cols = table_has_column(&conn, "remote_index", "pack_offset");
         let has_gdrive_profile_col = table_has_column(&conn, "remote_index", "gdrive_profile");
         let has_storage_class_col = table_has_column(&conn, "remote_index", "storage_class");
@@ -412,6 +462,7 @@ impl StateDb {
             has_mirror_profile_col,
             has_mirror_storage_class_col,
             has_rollup_tables,
+            has_hash_ctime_col,
             v2_cache: RefCell::new(V2Cache::default()),
         })
     }
@@ -438,6 +489,7 @@ impl StateDb {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
+            let has_hash_ctime_col = table_has_column(&conn, "hash_index", "ctime_ns");
             return Ok(Some(Self {
                 conn,
                 schema_version: detected,
@@ -451,6 +503,7 @@ impl StateDb {
                 has_mirror_profile_col: true,
                 has_mirror_storage_class_col: true,
                 has_rollup_tables: rollup_cnt == 2,
+                has_hash_ctime_col,
                 v2_cache: RefCell::new(V2Cache::default()),
             }));
         }
@@ -471,6 +524,7 @@ impl StateDb {
             )
             .unwrap_or(0);
         let has_rollup_tables = rollup_cnt == 2;
+        let has_hash_ctime_col = table_has_column(&conn, "hash_index", "ctime_ns");
         Ok(Some(Self {
             conn,
             schema_version: 1,
@@ -484,6 +538,7 @@ impl StateDb {
             has_mirror_profile_col,
             has_mirror_storage_class_col,
             has_rollup_tables,
+            has_hash_ctime_col,
             v2_cache: RefCell::new(V2Cache::default()),
         }))
     }
@@ -529,6 +584,104 @@ impl StateDb {
             0
         };
         Ok((r_cnt.max(0) as usize, 0, m_cnt.max(0) as usize, 0))
+    }
+
+    pub fn get_meta_str(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn set_meta_str(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT INTO catalog_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// True if this SQLite catalog's remote/mirror index belongs to `backend_id`
+    /// (or has not yet been bound to a specific backend identity).
+    pub fn remote_matches_backend(&self, backend_id: &str) -> bool {
+        match self.get_meta_str(REMOTE_BACKEND_META_KEY) {
+            Some(ref stored) => stored == backend_id,
+            None => true,
+        }
+    }
+
+    /// Ensure the catalog's remote and mirror indices belong strictly to `backend_id`.
+    /// When switching to a different backend/bucket/prefix/local_path, atomically clears
+    /// stale remote/mirror rows from the previous destination while preserving local
+    /// `hash_index`, `pins`, `daily_rollups`, `transfer_samples`, and `bench_runs`.
+    pub fn prepare_remote_backend(&mut self, backend_id: &str) -> Result<bool> {
+        match self.get_meta_str(REMOTE_BACKEND_META_KEY) {
+            Some(ref stored) if stored == backend_id => return Ok(false),
+            None => {
+                self.set_meta_str(REMOTE_BACKEND_META_KEY, backend_id)?;
+                return Ok(false);
+            }
+            Some(_) => {}
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )?;
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            tx.execute_batch(
+                "DELETE FROM blobs_hot;
+                 DELETE FROM blob_pages;
+                 DELETE FROM blob_sha_idx;
+                 DELETE FROM objects;
+                 DELETE FROM mirror_hot;
+                 DELETE FROM ct_packs;
+                 DELETE FROM mt_packs;
+                 DELETE FROM sqlite_sequence WHERE name IN ('objects', 'blobs_hot');",
+            )?;
+            for (k, v) in [
+                ("root_ct_id", "0"),
+                ("root_mt_id", "0"),
+                ("packed_blob_count", "0"),
+                ("mirror_tree_count", "0"),
+                ("total_packed_entries", "0"),
+                ("unique_pack_objects", "0"),
+            ] {
+                tx.execute(
+                    "INSERT INTO catalog_meta(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
+        } else {
+            tx.execute("DELETE FROM remote_index", [])?;
+            if self.has_mirror_table {
+                tx.execute("DELETE FROM mirror_index", [])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO catalog_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![REMOTE_BACKEND_META_KEY, backend_id],
+        )?;
+        tx.commit()?;
+        self.packed_blob_count = 0;
+        self.root_ct_id = 0;
+        self.root_mt_id = 0;
+        let mut cache = self.v2_cache.borrow_mut();
+        cache.clear_objects();
+        cache.blob_pages.clear();
+        cache.ct_packs.clear();
+        cache.mt_packs.clear();
+        Ok(true)
     }
 
     pub fn needs_auto_compact(&self) -> bool {
@@ -868,22 +1021,28 @@ impl StateDb {
     // ---------- Public Hash Index API ----------
 
     pub fn load_all_hashes(&self) -> Result<Vec<HashRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT rel_path, size, mtime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at
-             FROM hash_index ORDER BY rel_path",
-        )?;
+        let ctime_sel = if self.has_hash_ctime_col {
+            "ctime_ns"
+        } else {
+            "0 AS ctime_ns"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rel_path, size, mtime_ns, {ctime_sel}, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at
+             FROM hash_index ORDER BY rel_path"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(HashRecord {
                 rel_path: r.get(0)?,
                 size: r.get::<_, i64>(1)? as u64,
                 mtime_ns: r.get(2)?,
-                ino: r.get::<_, i64>(3)? as u64,
-                dev: r.get::<_, i64>(4)? as u64,
-                sha256: r.get(5)?,
-                blake3: r.get(6)?,
-                is_secret: r.get::<_, i64>(7)? != 0,
-                is_sqlite: r.get::<_, i64>(8)? != 0,
-                updated_at: r.get(9)?,
+                ctime_ns: r.get(3)?,
+                ino: r.get::<_, i64>(4)? as u64,
+                dev: r.get::<_, i64>(5)? as u64,
+                sha256: r.get(6)?,
+                blake3: r.get(7)?,
+                is_secret: r.get::<_, i64>(8)? != 0,
+                is_sqlite: r.get::<_, i64>(9)? != 0,
+                updated_at: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -896,11 +1055,12 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO hash_index(rel_path, size, mtime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO hash_index(rel_path, size, mtime_ns, ctime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(rel_path) DO UPDATE SET
                    size=excluded.size,
                    mtime_ns=excluded.mtime_ns,
+                   ctime_ns=excluded.ctime_ns,
                    ino=excluded.ino,
                    dev=excluded.dev,
                    sha256=excluded.sha256,
@@ -914,6 +1074,7 @@ impl StateDb {
                     r.rel_path,
                     r.size as i64,
                     r.mtime_ns,
+                    r.ctime_ns,
                     r.ino as i64,
                     r.dev as i64,
                     r.sha256,
@@ -1138,6 +1299,55 @@ impl StateDb {
                 ),
                 params![norm],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Look up the most recent remote object record indexed for `rel_path` (works on both v2 and v1).
+    pub fn find_remote_by_rel_path(&self, norm: &str) -> Result<Option<RemoteRecord>> {
+        if self.schema_version >= CATALOG_SCHEMA_VERSION {
+            if let Some(b) = self
+                .conn
+                .query_row(
+                    "SELECT blob_id, sha256, blake3, bytes, obj_id, member, rel_path, pack_offset, pack_length, verified_epoch, verify_mode, is_remote
+                     FROM blobs_hot WHERE rel_path = ?1 AND is_remote = 1 ORDER BY blob_id DESC LIMIT 1",
+                    params![norm],
+                    Self::load_hot_blob_row,
+                )
+                .optional()?
+            {
+                if let Some(obj) = self.get_object(b.obj_id)? {
+                    return Ok(Some(b.to_remote_record(&obj)));
+                }
+            }
+            let mut stmt = self
+                .conn
+                .prepare("SELECT page_id, payload FROM blob_pages ORDER BY page_id DESC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let pid: i64 = r.get(0)?;
+                let comp: Vec<u8> = r.get(1)?;
+                let page = decode_blob_page(pid, &comp)?;
+                for b in page.iter().rev() {
+                    if b.is_remote && b.rel_path.as_deref() == Some(norm) {
+                        if let Some(obj) = self.get_object(b.obj_id)? {
+                            return Ok(Some(b.to_remote_record(&obj)));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        let cols = self.remote_select_cols();
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {cols} FROM remote_index WHERE rel_path = ?1 ORDER BY id DESC LIMIT 1"
+                ),
+                params![norm],
+                Self::row_to_remote,
             )
             .optional()
             .map_err(Into::into)
@@ -2055,23 +2265,31 @@ impl StateDb {
     }
 
     pub fn find_hash(&self, rel_path: &str) -> Result<Option<HashRecord>> {
+        let ctime_sel = if self.has_hash_ctime_col {
+            "ctime_ns"
+        } else {
+            "0 AS ctime_ns"
+        };
         self.conn
             .query_row(
-                "SELECT rel_path, size, mtime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at
-                 FROM hash_index WHERE rel_path = ?1",
+                &format!(
+                    "SELECT rel_path, size, mtime_ns, {ctime_sel}, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at
+                     FROM hash_index WHERE rel_path = ?1"
+                ),
                 params![rel_path],
                 |r| {
                     Ok(HashRecord {
                         rel_path: r.get(0)?,
                         size: r.get::<_, i64>(1)? as u64,
                         mtime_ns: r.get(2)?,
-                        ino: r.get::<_, i64>(3)? as u64,
-                        dev: r.get::<_, i64>(4)? as u64,
-                        sha256: r.get(5)?,
-                        blake3: r.get(6)?,
-                        is_secret: r.get::<_, i64>(7)? != 0,
-                        is_sqlite: r.get::<_, i64>(8)? != 0,
-                        updated_at: r.get(9)?,
+                        ctime_ns: r.get(3)?,
+                        ino: r.get::<_, i64>(4)? as u64,
+                        dev: r.get::<_, i64>(5)? as u64,
+                        sha256: r.get(6)?,
+                        blake3: r.get(7)?,
+                        is_secret: r.get::<_, i64>(8)? != 0,
+                        is_sqlite: r.get::<_, i64>(9)? != 0,
+                        updated_at: r.get(10)?,
                     })
                 },
             )
@@ -2130,6 +2348,10 @@ impl StateDb {
                 "UPDATE hash_index SET rel_path = ?2 WHERE rel_path = ?1",
                 params![old_rel, new_rel],
             )?;
+            tx.execute(
+                "UPDATE pins SET path = ?2 WHERE path = ?1",
+                params![old_rel, new_rel],
+            )?;
             if let Some((bid, mt, mo, ep)) = src_entry {
                 tx.execute(
                     "INSERT INTO mirror_hot(rel_path, blob_id, mtime_ns, mode, synced_epoch, deleted)
@@ -2161,6 +2383,10 @@ impl StateDb {
         tx.execute("DELETE FROM hash_index WHERE rel_path = ?1", params![new_rel])?;
         tx.execute(
             "UPDATE hash_index SET rel_path = ?2 WHERE rel_path = ?1",
+            params![old_rel, new_rel],
+        )?;
+        tx.execute(
+            "UPDATE pins SET path = ?2 WHERE path = ?1",
             params![old_rel, new_rel],
         )?;
         if self.has_mirror_table {
@@ -2441,6 +2667,42 @@ impl StateDb {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Record a batch of passive transfer timing samples in one SQLite transaction
+    /// (prunes entries older than 30 days once per batch instead of per file).
+    pub fn record_transfer_samples_batch(
+        &mut self,
+        samples: &[(u64, &str, &str, u64, u64, u16)],
+    ) -> Result<()> {
+        if !self.has_rollup_tables || samples.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO transfer_samples(at_epoch, provider, op, bytes, elapsed_ms, status_code)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for &(at_epoch, provider, op, bytes, elapsed_ms, status_code) in samples {
+                stmt.execute(params![
+                    at_epoch as i64,
+                    provider,
+                    op,
+                    bytes as i64,
+                    elapsed_ms as i64,
+                    status_code as i64,
+                ])?;
+            }
+        }
+        let max_epoch = samples.iter().map(|s| s.0).max().unwrap_or(0);
+        let cutoff = max_epoch.saturating_sub(30 * 86_400) as i64;
+        let _ = tx.execute(
+            "DELETE FROM transfer_samples WHERE at_epoch < ?1",
+            params![cutoff],
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record one passive real transfer timing sample (prunes entries older than 30 days).

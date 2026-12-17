@@ -11,7 +11,7 @@ use crate::engine::{
     acquire_read_lock, acquire_write_lease, remote_key_for, Guard, ManifestFormat, PullReport,
 };
 use crate::error::SwapError;
-use crate::hash::{hash_reader_full, sha256_file_fast, SQLITE_MAGIC};
+use crate::hash::{hash_reader_full, hash_reader_full_fast, sha256_file_fast, SecretContentScan, SQLITE_MAGIC};
 use crate::pack::extract_member_verified;
 use crate::remote::{content_type_for, ConflictPolicy, RemoteClient, UploadSpec};
 use crate::scan::{build_globset, scan_drive};
@@ -19,7 +19,6 @@ use crate::stub::{append_journal, now_iso, stub_path_for, OffloadStub, UploadInt
 use anyhow::{Context, Result};
 use futures::stream::FuturesUnordered;
 use futures::TryStreamExt;
-use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::ser::SerializeSeq;
@@ -206,39 +205,51 @@ pub(crate) async fn resolve_authoritative_ia_bytes(
             .into_iter()
             .collect();
         if !keys_to_check.is_empty() {
-            let client = RemoteClient::connect_ro(root, cfg)?;
-            if keys_to_check.len() > 200 {
-                if let Ok(listed) = client.list_prefix(&cfg.normalized_prefix()).await {
-                    for o in listed {
-                        live_class.insert(o.key, o.storage_class);
+            let probe_fut = async {
+                let mut found: HashMap<String, Option<String>> = HashMap::new();
+                let client = RemoteClient::connect_ro(root, cfg)?;
+                if keys_to_check.len() > 200 {
+                    if let Ok(listed) = client.list_prefix(&cfg.normalized_prefix()).await {
+                        for o in listed {
+                            found.insert(o.key, o.storage_class);
+                        }
                     }
                 }
-            }
-            let need_head: Vec<String> = keys_to_check
-                .into_iter()
-                .filter(|k| !live_class.contains_key(k))
-                .collect();
-            let sem = Arc::new(Semaphore::new(16));
-            let mut tasks = FuturesUnordered::new();
-            for k in need_head {
-                let permit = sem.clone().acquire_owned().await?;
-                let cli = client.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _p = permit;
-                    let res = cli.head(&k).await;
-                    (k, res)
-                }));
-            }
-            while let Some((k, res)) = tasks.try_next().await? {
-                match res {
-                    Ok(Some(o)) => {
-                        live_class.insert(k, o.storage_class);
-                    }
-                    Ok(None) | Err(_) => {
-                        live_class.insert(k, None);
+                let need_head: Vec<String> = keys_to_check
+                    .into_iter()
+                    .filter(|k| !found.contains_key(k))
+                    .collect();
+                let sem = Arc::new(Semaphore::new(16));
+                let mut tasks = FuturesUnordered::new();
+                for k in need_head {
+                    let permit = sem.clone().acquire_owned().await?;
+                    let cli = client.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let _p = permit;
+                        let res = cli.head(&k).await;
+                        (k, res)
+                    }));
+                }
+                while let Some((k, res)) = tasks.try_next().await? {
+                    match res {
+                        Ok(Some(o)) => {
+                            found.insert(k, o.storage_class);
+                        }
+                        Ok(None) | Err(_) => {
+                            found.insert(k, None);
+                        }
                     }
                 }
-            }
+                Ok::<_, anyhow::Error>(found)
+            };
+            live_class = if tokio::runtime::Handle::try_current().is_ok() {
+                probe_fut.await?
+            } else {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(probe_fut)?
+            };
         }
     }
 
@@ -556,65 +567,70 @@ pub fn export_manifest_standard_doc(
         let mut list: Vec<(usize, ManifestEntry)> = Vec::new();
         let mut seq = 0usize;
         if let Some(db) = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))? {
-            let remotes = db.load_all_remotes_by_id()?;
-            list.reserve(remotes.len());
-            for r in remotes {
-                let rel = r.rel_path.unwrap_or(r.object_key.clone());
-                if let Some(ref ig) = ignore_set {
-                    let stub_rel = format!("{rel}{}", cfg.drive.stub_suffix);
-                    if ig.is_match(&rel) || ig.is_match(&stub_rel) {
-                        ignored_stubs += 1;
+            if db.remote_matches_backend(&cfg.backend_identity_key(root)) {
+                let remotes = db.load_all_remotes_by_id()?;
+                list.reserve(remotes.len());
+                for r in remotes {
+                    let rel = r.rel_path.unwrap_or(r.object_key.clone());
+                    if let Some(ref ig) = ignore_set {
+                        let stub_rel = format!("{rel}{}", cfg.drive.stub_suffix);
+                        if ig.is_match(&rel) || ig.is_match(&stub_rel) {
+                            ignored_stubs += 1;
+                            continue;
+                        }
+                    }
+                    list.push((
+                        seq,
+                        ManifestEntry {
+                            path: rel,
+                            bytes: r.bytes,
+                            stored_bytes: Some(r.stored_bytes),
+                            sha256: r.sha256,
+                            blake3: r.blake3,
+                            key: r.object_key,
+                            encoding: r.encoding,
+                            member: r.member,
+                            pack_offset: r.pack_offset,
+                            pack_length: r.pack_length,
+                            pack_codec: r.pack_codec,
+                            storage_class: r.storage_class,
+                            verified_at: Some(r.verified_at),
+                            local_state: None,
+                        },
+                    ));
+                    seq += 1;
+                }
+                for m in db.load_mirrors_missing_from_remotes()? {
+                    if validate_logical_rel_path(&m.rel_path).is_err() {
                         continue;
                     }
-                }
-                list.push((
-                    seq,
-                    ManifestEntry {
-                        path: rel,
-                        bytes: r.bytes,
-                        stored_bytes: Some(r.stored_bytes),
-                        sha256: r.sha256,
-                        blake3: r.blake3,
-                        key: r.object_key,
-                        encoding: r.encoding,
-                        member: r.member,
-                        pack_offset: r.pack_offset,
-                        pack_length: r.pack_length,
-                        pack_codec: r.pack_codec,
-                        storage_class: r.storage_class,
-                        verified_at: Some(r.verified_at),
-                        local_state: None,
-                    },
-                ));
-                seq += 1;
-            }
-            for m in db.load_mirrors_missing_from_remotes()? {
-                if let Some(ref ig) = ignore_set {
-                    let stub_rel = format!("{}{}", m.rel_path, cfg.drive.stub_suffix);
-                    if ig.is_match(&m.rel_path) || ig.is_match(&stub_rel) {
-                        ignored_stubs += 1;
-                        continue;
+                    if let Some(ref ig) = ignore_set {
+                        let stub_rel = format!("{}{}", m.rel_path, cfg.drive.stub_suffix);
+                        if ig.is_match(&m.rel_path) || ig.is_match(&stub_rel) {
+                            ignored_stubs += 1;
+                            continue;
+                        }
                     }
+                    list.push((
+                        usize::MAX, // lower priority than remote_index if a keyless remote_index row collides
+                        ManifestEntry {
+                            path: m.rel_path,
+                            bytes: m.bytes,
+                            stored_bytes: Some(m.pack_length.unwrap_or(m.bytes)),
+                            sha256: m.sha256,
+                            blake3: None,
+                            key: m.object_key,
+                            encoding: m.encoding,
+                            member: m.member,
+                            pack_offset: m.pack_offset,
+                            pack_length: m.pack_length,
+                            pack_codec: m.pack_codec,
+                            storage_class: m.storage_class,
+                            verified_at: Some(m.synced_at),
+                            local_state: None,
+                        },
+                    ));
                 }
-                list.push((
-                    usize::MAX, // lower priority than remote_index if a keyless remote_index row collides
-                    ManifestEntry {
-                        path: m.rel_path,
-                        bytes: m.bytes,
-                        stored_bytes: Some(m.pack_length.unwrap_or(m.bytes)),
-                        sha256: m.sha256,
-                        blake3: None,
-                        key: m.object_key,
-                        encoding: m.encoding,
-                        member: m.member,
-                        pack_offset: m.pack_offset,
-                        pack_length: m.pack_length,
-                        pack_codec: m.pack_codec,
-                        storage_class: m.storage_class,
-                        verified_at: Some(m.synced_at),
-                        local_state: None,
-                    },
-                ));
             }
         }
         // Sort by (path, priority) so for any duplicate remote_index paths the latest row wins,
@@ -638,59 +654,26 @@ pub fn export_manifest_standard_doc(
     } else {
         let mut entries_map: BTreeMap<String, ManifestEntry> = BTreeMap::new();
         if let Some(db) = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))? {
-            for r in db.load_all_remotes_by_id()? {
-                let rel = r.rel_path.clone().unwrap_or_else(|| r.object_key.clone());
-                if let Some(ref ig) = ignore_set {
-                    let stub_rel = format!("{rel}{}", cfg.drive.stub_suffix);
-                    if ig.is_match(&rel) || ig.is_match(&stub_rel) {
-                        ignored_stubs += 1;
+            if db.remote_matches_backend(&cfg.backend_identity_key(root)) {
+                for r in db.load_all_remotes_by_id()? {
+                    let rel = r.rel_path.clone().unwrap_or_else(|| r.object_key.clone());
+                    if validate_logical_rel_path(&rel).is_err() {
                         continue;
                     }
-                }
-                let local_present = root.join(&rel).is_file();
-                let stub_present = stub_path_for(&root.join(&rel), &cfg.drive.stub_suffix).is_file();
-                let local_state = Some(
-                    if local_present {
-                        "present"
-                    } else if stub_present {
-                        "offloaded"
-                    } else {
-                        "remote_only"
+                    if let Some(ref ig) = ignore_set {
+                        let stub_rel = format!("{rel}{}", cfg.drive.stub_suffix);
+                        if ig.is_match(&rel) || ig.is_match(&stub_rel) {
+                            ignored_stubs += 1;
+                            continue;
+                        }
                     }
-                    .to_string(),
-                );
-                entries_map.insert(
-                    rel.clone(),
-                    ManifestEntry {
-                        path: rel,
-                        bytes: r.bytes,
-                        stored_bytes: Some(r.stored_bytes),
-                        sha256: r.sha256,
-                        blake3: r.blake3,
-                        key: r.object_key,
-                        encoding: r.encoding,
-                        member: r.member,
-                        pack_offset: r.pack_offset,
-                        pack_length: r.pack_length,
-                        pack_codec: r.pack_codec,
-                        storage_class: r.storage_class,
-                        verified_at: Some(r.verified_at),
-                        local_state,
-                    },
-                );
-            }
-            for m in db.load_mirrors_missing_from_remotes()? {
-                if let Some(ref ig) = ignore_set {
-                    let stub_rel = format!("{}{}", m.rel_path, cfg.drive.stub_suffix);
-                    if ig.is_match(&m.rel_path) || ig.is_match(&stub_rel) {
-                        ignored_stubs += 1;
-                        continue;
-                    }
-                }
-                entries_map.entry(m.rel_path.clone()).or_insert_with(|| {
-                    let local_present = root.join(&m.rel_path).is_file();
-                    let stub_present =
-                        stub_path_for(&root.join(&m.rel_path), &cfg.drive.stub_suffix).is_file();
+                    let (local_present, stub_present) = match safe_rel_path(root, &rel) {
+                        Some((_, local_abs)) => (
+                            local_abs.is_file(),
+                            stub_path_for(&local_abs, &cfg.drive.stub_suffix).is_file(),
+                        ),
+                        None => (false, false),
+                    };
                     let local_state = Some(
                         if local_present {
                             "present"
@@ -701,23 +684,73 @@ pub fn export_manifest_standard_doc(
                         }
                         .to_string(),
                     );
-                    ManifestEntry {
-                        path: m.rel_path,
-                        bytes: m.bytes,
-                        stored_bytes: Some(m.pack_length.unwrap_or(m.bytes)),
-                        sha256: m.sha256,
-                        blake3: None,
-                        key: m.object_key,
-                        encoding: m.encoding,
-                        member: m.member,
-                        pack_offset: m.pack_offset,
-                        pack_length: m.pack_length,
-                        pack_codec: m.pack_codec,
-                        storage_class: m.storage_class,
-                        verified_at: Some(m.synced_at),
-                        local_state,
+                    entries_map.insert(
+                        rel.clone(),
+                        ManifestEntry {
+                            path: rel,
+                            bytes: r.bytes,
+                            stored_bytes: Some(r.stored_bytes),
+                            sha256: r.sha256,
+                            blake3: r.blake3,
+                            key: r.object_key,
+                            encoding: r.encoding,
+                            member: r.member,
+                            pack_offset: r.pack_offset,
+                            pack_length: r.pack_length,
+                            pack_codec: r.pack_codec,
+                            storage_class: r.storage_class,
+                            verified_at: Some(r.verified_at),
+                            local_state,
+                        },
+                    );
+                }
+                for m in db.load_mirrors_missing_from_remotes()? {
+                    if validate_logical_rel_path(&m.rel_path).is_err() {
+                        continue;
                     }
-                });
+                    if let Some(ref ig) = ignore_set {
+                        let stub_rel = format!("{}{}", m.rel_path, cfg.drive.stub_suffix);
+                        if ig.is_match(&m.rel_path) || ig.is_match(&stub_rel) {
+                            ignored_stubs += 1;
+                            continue;
+                        }
+                    }
+                    entries_map.entry(m.rel_path.clone()).or_insert_with(|| {
+                        let (local_present, stub_present) = match safe_rel_path(root, &m.rel_path) {
+                            Some((_, local_abs)) => (
+                                local_abs.is_file(),
+                                stub_path_for(&local_abs, &cfg.drive.stub_suffix).is_file(),
+                            ),
+                            None => (false, false),
+                        };
+                        let local_state = Some(
+                            if local_present {
+                                "present"
+                            } else if stub_present {
+                                "offloaded"
+                            } else {
+                                "remote_only"
+                            }
+                            .to_string(),
+                        );
+                        ManifestEntry {
+                            path: m.rel_path,
+                            bytes: m.bytes,
+                            stored_bytes: Some(m.pack_length.unwrap_or(m.bytes)),
+                            sha256: m.sha256,
+                            blake3: None,
+                            key: m.object_key,
+                            encoding: m.encoding,
+                            member: m.member,
+                            pack_offset: m.pack_offset,
+                            pack_length: m.pack_length,
+                            pack_codec: m.pack_codec,
+                            storage_class: m.storage_class,
+                            verified_at: Some(m.synced_at),
+                            local_state,
+                        }
+                    });
+                }
             }
         }
         let scan = scan_drive(root, cfg, false, true, 0)?;
@@ -729,16 +762,37 @@ pub fn export_manifest_standard_doc(
                 }
             }
             if let Some(ref s) = st.stub {
+                if let Some(ref sb) = s.bucket {
+                    if !sb.is_empty() && sb != &cfg.backend.bucket {
+                        ignored_stubs += 1;
+                        continue;
+                    }
+                }
                 if let Some(ref ig) = ignore_set {
                     if ig.is_match(&s.path) {
                         ignored_stubs += 1;
                         continue;
                     }
                 }
-                let local_present = root.join(&s.path).is_file();
+                let (norm_rel, local_abs) = crate::engine::validate_stub_restore_target(
+                    root,
+                    Some(cfg),
+                    &cfg.drive.stub_suffix,
+                    &root.join(&st.rel_path),
+                    &s.path,
+                    Some(&s.key),
+                    None,
+                )
+                .map_err(|why| {
+                    SwapError::refused(format!(
+                        "refusing manifest export: invalid stub {}: {why}",
+                        st.rel_path
+                    ))
+                })?;
+                let local_present = local_abs.is_file();
                 let stored_bytes = s.pack_length.unwrap_or(s.bytes);
-                entries_map.entry(s.path.clone()).or_insert_with(|| ManifestEntry {
-                    path: s.path.clone(),
+                entries_map.entry(norm_rel.clone()).or_insert_with(|| ManifestEntry {
+                    path: norm_rel,
                     bytes: s.bytes,
                     stored_bytes: Some(stored_bytes),
                     sha256: s.sha256.clone(),
@@ -832,6 +886,7 @@ struct ParsedManifest {
     bucket: String,
     prefix: String,
     computed_sha256: String,
+    raw_entry_count: usize,
     entries: Vec<ManifestEntry>,
     issues: Vec<String>,
 }
@@ -849,6 +904,8 @@ struct RawSwapdriveManifest {
     filtered: bool,
     #[serde(default)]
     view_sha256: Option<String>,
+    #[serde(default)]
+    count: Option<usize>,
     entries: Vec<ManifestEntry>,
 }
 
@@ -885,8 +942,7 @@ fn maybe_decompress_manifest(raw: Vec<u8>, label: &str) -> Result<Vec<u8>> {
 }
 
 fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
-    let (f, _) = open_file_nofollow_walk(path)
-        .with_context(|| format!("failed opening manifest {}", path.display()))?;
+    let (f, _) = open_file_nofollow_walk(path).context("failed opening manifest")?;
     read_open_file_bounded(f, &path.display().to_string(), max_bytes)
 }
 
@@ -995,6 +1051,7 @@ fn validate_and_dedup_sorted_entries(
     prefix: &str,
     mut entries: Vec<ManifestEntry>,
     cfg: &SwapConfig,
+    root: Option<&Path>,
     issues: &mut Vec<String>,
 ) -> Vec<ManifestEntry> {
     if !entries.windows(2).all(|w| w[0].path <= w[1].path) {
@@ -1005,6 +1062,44 @@ fn validate_and_dedup_sorted_entries(
     for e in entries {
         if e.path.is_empty() || e.key.is_empty() {
             issues.push(format!("entry {:?} missing path or key", e.path));
+            continue;
+        }
+        let clean_path = match validate_logical_rel_path(&e.path) {
+            Ok(p) => p,
+            Err(_) => {
+                issues.push(format!(
+                    "entry {:?} has invalid or escaping path (must be relative with no '..' or leading '/')",
+                    e.path
+                ));
+                continue;
+            }
+        };
+        if crate::ops::strip_suffix_ci(&clean_path, &cfg.drive.stub_suffix).is_some()
+            || crate::ops::strip_suffix_ci(&clean_path, crate::config::DEFAULT_STUB_SUFFIX)
+                .is_some()
+        {
+            issues.push(format!(
+                "entry {:?} targets an offloaded stub filename (manifests must list logical paths, not stubs)",
+                e.path
+            ));
+            continue;
+        }
+        let is_ctrl = match root {
+            Some(r) => crate::ops::is_protected_control_path(r, cfg, &clean_path),
+            None => crate::ops::is_protected_control_rel(&clean_path),
+        };
+        if is_ctrl {
+            issues.push(format!(
+                "entry {:?} targets a protected control/metadata path (.git, .swapdrive, config, stop_file)",
+                e.path
+            ));
+            continue;
+        }
+        if validate_strict_remote_key(&e.key).is_err() {
+            issues.push(format!(
+                "entry {:?} has invalid or escaping remote key {:?}",
+                e.path, e.key
+            ));
             continue;
         }
         if !is_valid_sha256_hex(&e.sha256) {
@@ -1065,10 +1160,20 @@ fn validate_and_dedup_sorted_entries(
 /// Returns `(ParsedManifest, true)` for a canonical cache hit (or external `archive_manifest`), or
 /// `(ParsedManifest, false)` for a valid legacy `swapdrive_manifest` that should be upgraded under
 /// the digest lock.
+#[allow(dead_code)]
 fn try_parse_cached_canonical_manifest(
     raw: &[u8],
     expected_sha: &str,
     cfg: &SwapConfig,
+) -> Option<(ParsedManifest, bool)> {
+    try_parse_cached_canonical_manifest_for_root(raw, expected_sha, cfg, None)
+}
+
+fn try_parse_cached_canonical_manifest_for_root(
+    raw: &[u8],
+    expected_sha: &str,
+    cfg: &SwapConfig,
+    root: Option<&Path>,
 ) -> Option<(ParsedManifest, bool)> {
     let raw_sha = hex::encode(Sha256::digest(raw));
     if raw_sha.eq_ignore_ascii_case(expected_sha) {
@@ -1078,11 +1183,13 @@ fn try_parse_cached_canonical_manifest(
                 && fast.entries.windows(2).all(|w| w[0].path < w[1].path)
             {
                 let mut issues = Vec::new();
+                let raw_entry_count = fast.entries.len();
                 let entries = validate_and_dedup_sorted_entries(
                     &fast.kind,
                     &fast.prefix,
                     fast.entries,
                     cfg,
+                    root,
                     &mut issues,
                 );
                 if issues.is_empty() {
@@ -1100,6 +1207,7 @@ fn try_parse_cached_canonical_manifest(
                                     bucket: fast.bucket,
                                     prefix: fast.prefix,
                                     computed_sha256: computed,
+                                    raw_entry_count,
                                     entries,
                                     issues,
                                 },
@@ -1111,7 +1219,7 @@ fn try_parse_cached_canonical_manifest(
             }
         }
     }
-    parse_manifest_bytes(raw, Some(expected_sha), cfg)
+    parse_manifest_bytes_for_root(raw, Some(expected_sha), cfg, root)
         .ok()
         .filter(|p| p.issues.is_empty())
         .map(|p| {
@@ -1143,7 +1251,7 @@ async fn load_and_parse_manifest(
             read_regular_bounded(&path, MAX_MANIFEST_BYTES)?,
             &path.display().to_string(),
         )?;
-        return parse_manifest_bytes(&raw, expected_sha256, cfg);
+        return parse_manifest_bytes_for_root(&raw, expected_sha256, cfg, Some(root));
     }
 
     let pinned_sha = expected_sha256
@@ -1159,7 +1267,7 @@ async fn load_and_parse_manifest(
             if let Ok(Some(f)) = open_file_in_dir_nofollow(&dir_fd, &cache_name) {
                 if let Ok(raw) = read_open_file_bounded(f, &cache_name, MAX_MANIFEST_BYTES) {
                     if let Some((parsed, canonical_ready)) =
-                        try_parse_cached_canonical_manifest(&raw, sha, cfg)
+                        try_parse_cached_canonical_manifest_for_root(&raw, sha, cfg, Some(root))
                     {
                         if canonical_ready {
                             return Ok(parsed);
@@ -1192,7 +1300,7 @@ async fn load_and_parse_manifest(
         if let Ok(Some(f)) = open_file_in_dir_nofollow(dir_fd, cache_name) {
             if let Ok(raw) = read_open_file_bounded(f, cache_name, MAX_MANIFEST_BYTES) {
                 if let Some((parsed, canonical_ready)) =
-                    try_parse_cached_canonical_manifest(&raw, sha, cfg)
+                    try_parse_cached_canonical_manifest_for_root(&raw, sha, cfg, Some(root))
                 {
                     if !canonical_ready && parsed.kind == "swapdrive_manifest" {
                         if let Ok(canon) = serialize_canonical_swapdrive_manifest_bytes(
@@ -1221,7 +1329,7 @@ async fn load_and_parse_manifest(
             .to_vec(),
         source,
     )?;
-    let parsed = parse_manifest_bytes(&data, expected_sha256, cfg)?;
+    let parsed = parse_manifest_bytes_for_root(&data, expected_sha256, cfg, Some(root))?;
     if parsed.issues.is_empty() {
         let cache_payload = if parsed.kind == "swapdrive_manifest" {
             serialize_canonical_swapdrive_manifest_bytes(
@@ -1246,10 +1354,20 @@ async fn load_and_parse_manifest(
     Ok(parsed)
 }
 
+#[allow(dead_code)]
 fn parse_manifest_bytes(
     raw: &[u8],
     expected_sha256: Option<&str>,
     cfg: &SwapConfig,
+) -> Result<ParsedManifest> {
+    parse_manifest_bytes_for_root(raw, expected_sha256, cfg, None)
+}
+
+fn parse_manifest_bytes_for_root(
+    raw: &[u8],
+    expected_sha256: Option<&str>,
+    cfg: &SwapConfig,
+    root: Option<&Path>,
 ) -> Result<ParsedManifest> {
     // Fast zero-DOM path for SwapDrive canonical manifests (avoids cloning every entry through serde_json::Value).
     let (kind, drive, bucket, prefix, embedded_sha, entries, mut issues, computed_sha256) =
@@ -1293,6 +1411,15 @@ fn parse_manifest_bytes(
                         )?,
                     )
                 };
+                let mut header_issues = Vec::new();
+                if let Some(hdr_count) = fast.count {
+                    if hdr_count != entries.len() {
+                        header_issues.push(format!(
+                            "manifest header count ({hdr_count}) does not match entries length ({})",
+                            entries.len()
+                        ));
+                    }
+                }
                 (
                     fast.kind,
                     fast.drive,
@@ -1300,7 +1427,7 @@ fn parse_manifest_bytes(
                     fast.prefix,
                     emb_sha,
                     entries,
-                    Vec::new(),
+                    header_issues,
                     computed,
                 )
             } else {
@@ -1326,13 +1453,15 @@ fn parse_manifest_bytes(
         }
     }
 
-    let deduped = validate_and_dedup_sorted_entries(&kind, &prefix, entries, cfg, &mut issues);
+    let raw_entry_count = entries.len();
+    let deduped = validate_and_dedup_sorted_entries(&kind, &prefix, entries, cfg, root, &mut issues);
     Ok(ParsedManifest {
         kind,
         drive,
         bucket,
         prefix,
         computed_sha256,
+        raw_entry_count,
         entries: deduped,
         issues,
     })
@@ -1425,6 +1554,18 @@ fn parse_generic_manifest_value(
     };
     let mut entries: Vec<ManifestEntry> = Vec::with_capacity(entries_arr.len());
     let mut issues: Vec<String> = Vec::new();
+    if let Some(hdr_count_v) = obj.get("count") {
+        match hdr_count_v.as_u64() {
+            Some(c) if (c as usize) == entries_arr.len() => {}
+            Some(c) => issues.push(format!(
+                "manifest header count ({c}) does not match entries length ({})",
+                entries_arr.len()
+            )),
+            None => issues.push(format!(
+                "manifest header count ({hdr_count_v}) must be a non-negative integer"
+            )),
+        }
+    }
     for (idx, item) in entries_arr.iter().enumerate() {
         match serde_json::from_value::<ManifestEntry>(item.clone()) {
             Ok(e) => entries.push(e),
@@ -1607,7 +1748,7 @@ pub async fn verify_manifest(
         valid: parsed.issues.is_empty(),
         manifest_sha256: parsed.computed_sha256,
         expected_sha256: expected_sha256.map(String::from),
-        entry_count: parsed.entries.len(),
+        entry_count: parsed.raw_entry_count,
         remote_checked: remote_check,
         remote_ok,
         storage_class_counts,
@@ -1633,6 +1774,17 @@ fn filter_manifest_targets(entries: Vec<ManifestEntry>, targets: &[String]) -> V
         .collect()
 }
 
+fn manifest_issues_are_policy(issues: &[String]) -> bool {
+    issues.iter().any(|i| {
+        let low = i.to_ascii_lowercase();
+        low.contains("escaping")
+            || low.contains("protected control")
+            || low.contains("offloaded stub")
+            || low.contains("invalid schema")
+            || low.contains("missing path or key")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pull_from_manifest_dry_run(
     root: &Path,
@@ -1648,16 +1800,55 @@ pub async fn run_pull_from_manifest_dry_run(
     let parsed =
         load_and_parse_manifest(root, cfg, source, from_remote, expected_manifest_sha256).await?;
     if !parsed.issues.is_empty() {
-        return Err(SwapError::refused(format!(
-            "manifest verification failed: {}",
-            parsed.issues.join("; ")
-        )));
+        let msg = format!("manifest verification failed: {}", parsed.issues.join("; "));
+        if manifest_issues_are_policy(&parsed.issues) {
+            return Err(SwapError::refused(msg));
+        }
+        return Err(anyhow::anyhow!(msg));
     }
     let selected = filter_manifest_targets(parsed.entries, targets);
     if selected.is_empty() {
         return Err(SwapError::refused(
             "no manifest entries matched the requested paths",
         ));
+    }
+    if let Some(d) = dest_override {
+        if crate::apfs::has_windows_drive_prefix(&d.to_string_lossy()) {
+            return Err(SwapError::refused(format!(
+                "refusing manifest pull --dest with drive-letter prefix: {}",
+                d.display()
+            )));
+        }
+        if crate::ops::is_protected_output_path(root, cfg, d) {
+            return Err(SwapError::refused(format!(
+                "refusing manifest pull --dest into protected control/metadata path: {}",
+                d.display()
+            )));
+        }
+    }
+    let dest_root = dest_override.unwrap_or(root);
+    let dest_exists = dest_root.exists();
+    for e in &selected {
+        let clean_rel = validate_logical_rel_path(&e.path).map_err(|_| {
+            SwapError::refused(format!(
+                "manifest entry {:?} escapes restore root or is not a valid relative path",
+                e.path
+            ))
+        })?;
+        if dest_exists && safe_rel_path(dest_root, &clean_rel).is_none() {
+            return Err(SwapError::refused(format!(
+                "manifest entry {:?} escapes restore root or traverses a symlink",
+                e.path
+            )));
+        }
+        if crate::ops::is_protected_control_path(dest_root, cfg, &clean_rel)
+            || crate::ops::is_protected_output_path(root, cfg, &dest_root.join(&clean_rel))
+        {
+            return Err(SwapError::refused(format!(
+                "manifest entry {:?} targets a protected control/metadata path",
+                e.path
+            )));
+        }
     }
     let mut seen_sha: HashSet<String> = HashSet::new();
     let mut total_logical_bytes = 0u64;
@@ -1678,7 +1869,6 @@ pub async fn run_pull_from_manifest_dry_run(
     }
     let ia_check =
         resolve_authoritative_ia_bytes(root, cfg, &ia_probe_items, max_ia_bytes_override).await?;
-    let dest_root = dest_override.unwrap_or(root);
     let free = host_free_bytes(dest_root)
         .or_else(|_| host_free_bytes(root))
         .unwrap_or(0);
@@ -1731,10 +1921,11 @@ pub async fn run_pull_from_manifest(
     let parsed =
         load_and_parse_manifest(root, cfg, source, from_remote, expected_manifest_sha256).await?;
     if !parsed.issues.is_empty() {
-        return Err(SwapError::refused(format!(
-            "manifest verification failed: {}",
-            parsed.issues.join("; ")
-        )));
+        let msg = format!("manifest verification failed: {}", parsed.issues.join("; "));
+        if manifest_issues_are_policy(&parsed.issues) {
+            return Err(SwapError::refused(msg));
+        }
+        return Err(anyhow::anyhow!(msg));
     }
     let selected = filter_manifest_targets(parsed.entries, targets);
     if selected.is_empty() {
@@ -1743,12 +1934,42 @@ pub async fn run_pull_from_manifest(
         ));
     }
 
+    if let Some(d) = dest_override {
+        if crate::apfs::has_windows_drive_prefix(&d.to_string_lossy()) {
+            return Err(SwapError::refused(format!(
+                "refusing manifest pull --dest with drive-letter prefix: {}",
+                d.display()
+            )));
+        }
+        if crate::ops::is_protected_output_path(root, cfg, d) {
+            return Err(SwapError::refused(format!(
+                "refusing manifest pull --dest into protected control/metadata path: {}",
+                d.display()
+            )));
+        }
+    }
     let (dest_root_fd_raw, dest_root) = match dest_override {
         Some(d) => open_dir_nofollow_walk(d, true)?,
         None => open_dir_nofollow_walk(root, false)?,
     };
     let dest_root_fd = Arc::new(dest_root_fd_raw);
 
+    for e in &selected {
+        let Some((norm_rel, _)) = safe_rel_path(&dest_root, &e.path) else {
+            return Err(SwapError::refused(format!(
+                "manifest entry {:?} escapes restore root or traverses a symlink",
+                e.path
+            )));
+        };
+        if crate::ops::is_protected_control_path(&dest_root, cfg, &norm_rel)
+            || crate::ops::is_protected_output_path(root, cfg, &dest_root.join(&norm_rel))
+        {
+            return Err(SwapError::refused(format!(
+                "manifest entry {:?} targets a protected control/metadata path",
+                e.path
+            )));
+        }
+    }
     let mut seen_sha: HashSet<String> = HashSet::new();
     let mut need_bytes = 0u64;
     let mut primary: Vec<ManifestEntry> = Vec::new();
@@ -1812,6 +2033,7 @@ pub async fn run_pull_from_manifest(
     let pack_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let dest_arc = Arc::new(dest_root.clone());
+    let cfg_arc = Arc::new(cfg.clone());
     let work_arc = Arc::new(work_dir.clone());
     let buf_bytes = cfg.hash.buffer_bytes.as_u64().clamp(64 << 10, 8 << 20) as usize;
 
@@ -1821,12 +2043,13 @@ pub async fn run_pull_from_manifest(
         let cli = client.clone();
         let droot = dest_arc.clone();
         let dfd = dest_root_fd.clone();
+        let c = cfg_arc.clone();
         let wdir = work_arc.clone();
         let pc = pack_cache.clone();
         let pl = pack_locks.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = permit;
-            restore_manifest_entry(&droot, &dfd, &cli, &entry, &wdir, &pc, &pl, buf_bytes).await
+            restore_manifest_entry(&droot, &dfd, &c, &cli, &entry, &wdir, &pc, &pl, buf_bytes).await
         }));
     }
 
@@ -1860,6 +2083,21 @@ pub async fn run_pull_from_manifest(
                 });
                 continue;
             };
+            if crate::ops::is_protected_control_path(&dest_root, cfg, &norm_rel) {
+                items.push(RestoreReceiptItem {
+                    path: norm_rel,
+                    destination: String::new(),
+                    key: Some(entry.key),
+                    bytes: entry.bytes,
+                    expected_sha256: Some(entry.sha256),
+                    sha256: None,
+                    storage_class: entry.storage_class,
+                    status: "failed".into(),
+                    verified: false,
+                    detail: Some("manifest target is a protected control/metadata path".into()),
+                });
+                continue;
+            }
             if let Some(src_file) = verified_src.get(&sha) {
                 let (parent_rel, leaf_name) = split_rel_parent_leaf(&norm_rel);
                 let parent_fd = match open_rel_dir_nofollow_create(&dest_root_fd, parent_rel) {
@@ -1995,6 +2233,7 @@ pub async fn run_pull_from_manifest(
                 let (it, _) = restore_manifest_entry(
                     &dest_root,
                     &dest_root_fd,
+                    cfg,
                     &client,
                     &entry,
                     &work_dir,
@@ -2090,6 +2329,7 @@ type PackLockMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 async fn restore_manifest_entry(
     dest_root: &Path,
     dest_root_fd: &File,
+    cfg: &SwapConfig,
     client: &RemoteClient,
     entry: &ManifestEntry,
     work_dir: &Path,
@@ -2122,6 +2362,13 @@ async fn restore_manifest_entry(
             "manifest path escapes restore root or traverses symlink".into(),
         );
     };
+    if crate::ops::is_protected_control_path(dest_root, cfg, &norm_rel) {
+        return fail_item(
+            norm_rel,
+            String::new(),
+            "manifest target is a protected control/metadata path".into(),
+        );
+    }
     let dest_s = dest.display().to_string();
     let (parent_rel, leaf_name) = split_rel_parent_leaf(&norm_rel);
     let parent_fd = match open_rel_dir_nofollow_create(dest_root_fd, parent_rel) {
@@ -2333,34 +2580,91 @@ pub fn receipt_from_pull_report(
     explicit_manifest_sha256: Option<String>,
 ) -> Result<RestoreReceipt> {
     let db = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))?;
-    let mut remote_by_path: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let backend_id = cfg.backend_identity_key(root);
+    let mut remote_by_path: HashMap<String, (String, Option<String>, String)> = HashMap::new();
     if let Some(d) = db {
-        if let Ok(all) = d.load_all_remotes() {
-            for r in all {
-                if let Some(p) = r.rel_path {
-                    remote_by_path.insert(p, (r.object_key, r.storage_class));
+        if d.remote_matches_backend(&backend_id) {
+            if let Ok(all) = d.load_all_remotes() {
+                for r in all {
+                    if let Some(p) = r.rel_path {
+                        remote_by_path.insert(p, (r.object_key, r.storage_class, r.sha256));
+                    }
+                }
+            }
+            if let Ok(mirrors) = d.load_all_mirrors() {
+                for m in mirrors {
+                    remote_by_path
+                        .entry(m.rel_path)
+                        .or_insert((m.object_key, m.storage_class, m.sha256));
                 }
             }
         }
     }
     let mut items = Vec::with_capacity(rep.items.len());
     for it in &rep.items {
-        let verified = (it.status == "restored" || it.status == "present") && it.sha256.is_some();
-        let (key, sc) = remote_by_path
+        let (key, sc, indexed_sha) = remote_by_path
             .get(&it.path)
-            .map(|(k, sc)| (Some(k.clone()), sc.clone()))
-            .unwrap_or((None, None));
+            .map(|(k, sc, sha)| (Some(k.clone()), sc.clone(), Some(sha.clone())))
+            .unwrap_or((None, None, None));
+        let (expected_sha, actual_sha, verified, status, detail) = if it.status == "present" {
+            let stub_verified = it
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("sha256 verified"));
+            let local_sha = it
+                .sha256
+                .clone()
+                .or_else(|| crate::hash::sha256_path(&root.join(&it.path), 1 << 20).ok());
+            let expected = if stub_verified {
+                it.sha256.clone().or(indexed_sha)
+            } else {
+                indexed_sha
+            };
+            match (&expected, &local_sha) {
+                (Some(exp), Some(act)) if exp == act => (
+                    expected,
+                    local_sha,
+                    true,
+                    "present".to_string(),
+                    it.detail.clone(),
+                ),
+                (Some(_), Some(_)) => (
+                    expected,
+                    local_sha,
+                    false,
+                    "modified".to_string(),
+                    Some("local file sha256 differs from expected indexed/remote sha256".to_string()),
+                ),
+                (None, Some(_)) => (
+                    None,
+                    local_sha,
+                    false,
+                    "present".to_string(),
+                    Some("no indexed/remote sha256 available to verify present local file".to_string()),
+                ),
+                _ => (expected, local_sha, false, it.status.clone(), it.detail.clone()),
+            }
+        } else {
+            let v = it.status == "restored" && it.sha256.is_some();
+            (
+                it.sha256.clone(),
+                it.sha256.clone(),
+                v,
+                it.status.clone(),
+                it.detail.clone(),
+            )
+        };
         items.push(RestoreReceiptItem {
             path: it.path.clone(),
             destination: root.join(&it.path).display().to_string(),
             key,
             bytes: it.bytes,
-            expected_sha256: it.sha256.clone(),
-            sha256: it.sha256.clone(),
+            expected_sha256: expected_sha,
+            sha256: actual_sha,
             storage_class: sc,
-            status: it.status.clone(),
+            status,
             verified,
-            detail: it.detail.clone(),
+            detail,
         });
     }
     finalize_restore_receipt(
@@ -2678,51 +2982,73 @@ pub async fn diff_manifests(
     })
 }
 
-fn validate_remote_key_override(key: &str) -> Result<String> {
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        return Err(SwapError::refused("--key must not be empty"));
-    }
-    if trimmed.starts_with('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-    {
+/// Strict authoritative remote object-key validator shared by `archive put --key`,
+/// `validate_stub_restore_target`, `evict_batch_inner`, `manifest verify/view/pull`, and `url`.
+/// Refuses empty keys, leading `/` or `./`, backslashes, control chars, `..`/`.`/empty segments,
+/// Windows drive-letter prefixes (`C:/...`, `c:x`), and colon-terminated drive segments (`x:`, `ab:/c`).
+pub(crate) fn validate_strict_remote_key(key: &str) -> Result<String> {
+    if key.contains('\\') || key.chars().any(crate::apfs::is_unsafe_control_or_bidi) {
         return Err(SwapError::refused(format!(
-            "invalid remote key {trimmed:?}: must be a clean relative S3 object key"
+            "invalid remote key {key:?}: control characters, bidi overrides, and backslashes are refused"
         )));
     }
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(SwapError::refused("remote key must not be empty"));
+    }
+    if trimmed.starts_with('/') || crate::apfs::has_windows_drive_prefix(trimmed) {
+        return Err(SwapError::refused(format!(
+            "invalid remote key {trimmed:?}: must be a clean relative object key without drive-letter prefix"
+        )));
+    }
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        let colon_drive = idx == 0 && seg.ends_with(':');
+        if seg.is_empty() || seg == "." || seg == ".." || colon_drive {
             return Err(SwapError::refused(format!(
-                "invalid remote key {trimmed:?}: empty or traversal path component"
+                "invalid remote key {trimmed:?}: empty, drive-prefix, or traversal path component"
             )));
         }
     }
     Ok(trimmed.to_string())
 }
 
-fn validate_logical_rel_path(rel: &str) -> Result<String> {
-    let trimmed = rel.trim().trim_start_matches("./");
+pub(crate) fn validate_remote_key_override(key: &str) -> Result<String> {
+    if key.contains('\\') || key.chars().any(crate::apfs::is_unsafe_control_or_bidi) {
+        return Err(SwapError::refused(format!(
+            "invalid --key {key:?}: control characters, bidi overrides, and backslashes are refused"
+        )));
+    }
+    if key.trim().is_empty() {
+        return Err(SwapError::refused("--key must not be empty"));
+    }
+    validate_strict_remote_key(key)
+}
+
+pub(crate) fn validate_logical_rel_path(rel: &str) -> Result<String> {
+    if rel.contains('\\') || rel.chars().any(crate::apfs::is_unsafe_control_or_bidi) {
+        return Err(SwapError::refused(format!(
+            "invalid logical path {rel:?}: control characters, bidi overrides, and backslashes are refused"
+        )));
+    }
+    let trimmed = rel.trim();
     if trimmed.is_empty() {
         return Err(SwapError::refused("logical path must not be empty"));
     }
-    if trimmed.starts_with('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-    {
+    if trimmed.starts_with('/') {
         return Err(SwapError::refused(format!(
             "invalid logical path {trimmed:?}"
         )));
     }
     let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        let is_win_drive = idx == 0
+            && ((seg.len() >= 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':')
+                || seg.ends_with(':'));
+        if seg.is_empty() || seg == "." || seg == ".." || is_win_drive {
             return Err(SwapError::refused(format!(
-                "invalid logical path {trimmed:?}: empty or traversal component"
+                "invalid logical path {trimmed:?}: empty, drive-prefix, or traversal component"
             )));
         }
         parts.push(seg);
@@ -2748,34 +3074,55 @@ fn check_secret_name(cfg: &SwapConfig, rel_or_name: &str) -> Result<()> {
 }
 
 fn resolve_input_file_nofollow(root: &Path, input: &Path) -> Result<(File, PathBuf, Option<String>)> {
+    use std::path::Component;
+    let raw_input = input.to_string_lossy();
+    if raw_input.contains('\\')
+        || raw_input
+            .chars()
+            .any(crate::apfs::is_unsafe_control_or_bidi)
+    {
+        return Err(SwapError::refused(format!(
+            "input path {raw_input:?} contains backslashes, control characters, or bidi overrides which are refused"
+        )));
+    }
+    for comp in input.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(SwapError::refused(format!(
+                "input path {raw_input:?} contains parent traversal ('..' is refused)"
+            )));
+        }
+    }
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let candidate = if input.is_absolute() {
         input.to_path_buf()
+    } else if fs::symlink_metadata(root.join(input)).is_ok() {
+        root.join(input)
     } else if fs::symlink_metadata(input).is_ok() {
         std::env::current_dir()?.join(input)
     } else {
         root.join(input)
     };
     let (file, clean_path) = open_file_nofollow_walk(&candidate)?;
-    let rel_inside = root
-        .canonicalize()
-        .ok()
-        .and_then(|canon_root| {
-            clean_path
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .and_then(|canon_parent| {
-                    let fname = clean_path.file_name()?;
-                    let full = canon_parent.join(fname);
-                    full.strip_prefix(&canon_root)
-                        .ok()
-                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                })
-        });
+    let rel_inside = clean_path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .and_then(|canon_parent| {
+            let fname = clean_path.file_name()?;
+            let full = canon_parent.join(fname);
+            full.strip_prefix(&canon_root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
+        })
+        .filter(|r| !r.is_empty());
     if let Some(ref rel) = rel_inside {
+        if crate::apfs::has_invalid_rel_chars(rel) {
+            return Err(SwapError::refused(format!(
+                "input path {rel:?} contains backslashes, control characters, or bidi overrides which are refused"
+            )));
+        }
         if safe_rel_path(root, rel).is_none() {
             return Err(SwapError::refused(format!(
-                "input path traverses a symlink inside drive root: {}",
-                clean_path.display()
+                "input path traverses a symlink inside drive root: {rel:?}"
             )));
         }
     }
@@ -2825,26 +3172,44 @@ pub async fn archive_put_single(
 ) -> Result<ArchivePutReceipt> {
     let t0 = std::time::Instant::now();
     if opts.execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused(format!(
-            "STOP file active at {}; refusing archive put",
-            cfg.stop_file_path(root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| ".swapdrive/STOP".into())
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing archive put",
+            cfg.stop_file_display()
         )));
     }
 
     let (mut f, abs_path, inside_rel) = resolve_input_file_nofollow(root, file_path)?;
+    if let Some(ref rel) = inside_rel {
+        if crate::ops::is_protected_control_path(root, cfg, rel) {
+            return Err(SwapError::refused(format!(
+                "refusing archive put on protected control/metadata path: {rel}"
+            )));
+        }
+    } else if crate::ops::is_unconditionally_protected_output_path(
+        &abs_path,
+        Some(&cfg.drive.stub_suffix),
+    ) {
+        return Err(SwapError::refused(format!(
+            "refusing archive put on protected control/metadata or stub path: {}",
+            abs_path.display()
+        )));
+    }
     let logical_path = if let Some(ref lp) = opts.logical_path {
         validate_logical_rel_path(lp)?
-    } else if let Some(rel) = inside_rel {
-        validate_logical_rel_path(&rel)?
+    } else if let Some(ref rel) = inside_rel {
+        validate_logical_rel_path(rel)?
     } else {
         let fname = abs_path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| SwapError::refused("input file has non-UTF8 name"))?;
+            .ok_or_else(|| SwapError::invalid_arg("input file has no valid UTF-8 filename"))?;
         validate_logical_rel_path(fname)?
     };
+    if crate::ops::is_protected_control_path(root, cfg, &logical_path) {
+        return Err(SwapError::refused(format!(
+            "refusing archive put with protected control/metadata logical_path: {logical_path}"
+        )));
+    }
     check_secret_name(cfg, &logical_path)?;
     if let Some(fname) = abs_path.file_name().and_then(|s| s.to_str()) {
         check_secret_name(cfg, fname)?;
@@ -2861,15 +3226,29 @@ pub async fn archive_put_single(
     let file_mtime_ns = mtime_ns(&md);
     let file_mode = md.permissions().mode() & 0o7777;
     let buf_bytes = cfg.hash.buffer_bytes.as_u64().clamp(64 << 10, 8 << 20) as usize;
-    let secret_content_re = BytesRegex::new(&cfg.scan.secret_content_regex)
-        .context("invalid scan.secret_content_regex")?;
+    let custom_secret_re = if cfg.scan.secret_content_regex.trim().is_empty()
+        || cfg.scan.secret_content_regex == crate::config::DEFAULT_SECRET_CONTENT_REGEX
+    {
+        None
+    } else {
+        Some(crate::config::compile_secret_content_regex(
+            &cfg.scan.secret_content_regex,
+        )?)
+    };
+    let secret_scan = if cfg.scan.secret_content_regex.trim().is_empty() {
+        SecretContentScan::None
+    } else if let Some(ref re) = custom_secret_re {
+        SecretContentScan::Custom(re)
+    } else {
+        SecretContentScan::DefaultLazy
+    };
     let secret_scan_max = cfg.scan.secret_content_scan_max_bytes.as_usize();
     let compute_b3 = cfg.hash.algorithm == crate::config::HashAlgorithm::Blake3;
-    let hashed = hash_reader_full(
+    let hashed = hash_reader_full_fast(
         &mut f,
         buf_bytes,
         compute_b3,
-        Some(&secret_content_re),
+        secret_scan,
         secret_scan_max,
     )?;
     if hashed.has_secret {
@@ -2906,7 +3285,7 @@ pub async fn archive_put_single(
         let cas = cfg.layout.mode == LayoutMode::Cas && clean.contains(&hashed.sha256);
         (clean, cas)
     } else {
-        let computed = remote_key_for(cfg, &logical_path, &hashed.sha256);
+        let computed = validate_strict_remote_key(&remote_key_for(cfg, &logical_path, &hashed.sha256))?;
         let cas = cfg.layout.mode == LayoutMode::Cas;
         (computed, cas)
     };
@@ -3090,6 +3469,7 @@ pub async fn archive_put_single(
             storage_class: rrec.storage_class.clone(),
             synced_at: ts.clone(),
         };
+        db.prepare_remote_backend(&cfg.backend_identity_key(root))?;
         db.upsert_remotes(&[rrec])?;
         db.upsert_mirrors(&[mrec])?;
         append_journal(
@@ -3138,6 +3518,7 @@ pub struct SqliteSnapshotOptions {
     pub create_only: bool,
     pub execute: bool,
     pub no_index: bool,
+    pub force: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3189,16 +3570,43 @@ pub async fn archive_snapshot_sqlite(
             "snapshot-sqlite requires --out <path>, --publish, or both",
         ));
     }
+    if let Some(ref out_p) = opts.out_path {
+        if crate::ops::is_protected_output_path(root, cfg, out_p) {
+            return Err(SwapError::refused(format!(
+                "refusing snapshot-sqlite --out on protected control/metadata path: {}",
+                out_p.display()
+            )));
+        }
+        crate::ops::check_output_file_writable(
+            out_p,
+            opts.force,
+            "snapshot-sqlite --out",
+            Some(&cfg.drive.stub_suffix),
+        )?;
+    }
     if opts.execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused(format!(
-            "STOP file active at {}; refusing snapshot-sqlite",
-            cfg.stop_file_path(root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| ".swapdrive/STOP".into())
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing snapshot-sqlite",
+            cfg.stop_file_display()
         )));
     }
 
-    let (mut header_f, abs_src, _) = resolve_input_file_nofollow(root, db_path)?;
+    let (mut header_f, abs_src, src_rel) = resolve_input_file_nofollow(root, db_path)?;
+    if let Some(ref rel) = src_rel {
+        if crate::ops::is_protected_control_path(root, cfg, rel) {
+            return Err(SwapError::refused(format!(
+                "refusing snapshot-sqlite on protected control/metadata path: {rel}"
+            )));
+        }
+    } else if crate::ops::is_unconditionally_protected_output_path(
+        &abs_src,
+        Some(&cfg.drive.stub_suffix),
+    ) {
+        return Err(SwapError::refused(format!(
+            "refusing snapshot-sqlite on protected control/metadata path: {}",
+            abs_src.display()
+        )));
+    }
     let src_md = header_f.metadata()?;
     let src_bytes = src_md.len();
     let mut magic = [0u8; 16];
@@ -3222,6 +3630,11 @@ pub async fn archive_snapshot_sqlite(
     }
     if let Some(ref lp) = opts.logical_path {
         let clean_lp = validate_logical_rel_path(lp)?;
+        if crate::ops::is_protected_control_path(root, cfg, &clean_lp) {
+            return Err(SwapError::refused(format!(
+                "refusing snapshot-sqlite with protected control/metadata logical_path: {clean_lp}"
+            )));
+        }
         check_secret_name(cfg, &clean_lp)?;
     }
     if let Some(ref k) = opts.key_override {
@@ -3325,8 +3738,8 @@ async fn archive_snapshot_sqlite_inner(
     .await??;
 
     let buf_bytes = cfg.hash.buffer_bytes.as_u64().clamp(64 << 10, 8 << 20) as usize;
-    let secret_content_re = BytesRegex::new(&cfg.scan.secret_content_regex)
-        .context("invalid scan.secret_content_regex")?;
+    let secret_content_re =
+        crate::config::compile_secret_content_regex(&cfg.scan.secret_content_regex)?;
     let secret_scan_max = cfg.scan.secret_content_scan_max_bytes.as_usize();
     let compute_b3 = cfg.hash.algorithm == crate::config::HashAlgorithm::Blake3;
 
@@ -3441,7 +3854,7 @@ async fn archive_snapshot_sqlite_inner(
         (clean, cas)
     } else {
         (
-            remote_key_for(cfg, &logical_path, &stored_sha256),
+            validate_strict_remote_key(&remote_key_for(cfg, &logical_path, &stored_sha256))?,
             cfg.layout.mode == LayoutMode::Cas,
         )
     };
@@ -3581,6 +3994,7 @@ async fn archive_snapshot_sqlite_inner(
             storage_class: rrec.storage_class.clone(),
             synced_at: ts.clone(),
         };
+        db.prepare_remote_backend(&cfg.backend_identity_key(root))?;
         db.upsert_remotes(&[rrec])?;
         db.upsert_mirrors(&[mrec])?;
         append_journal(
@@ -4256,7 +4670,8 @@ mod tests {
         )
         .unwrap();
         let m1_sha = m1_val["manifest_sha256"].as_str().unwrap().to_string();
-        let m1_file = td.path().join("m1.json");
+        fs::create_dir_all(root.join("manifests")).unwrap();
+        let m1_file = root.join("manifests/m1.json");
         fs::write(&m1_file, serde_json::to_vec_pretty(&m1_val).unwrap()).unwrap();
         archive_put_single(
             &root,
@@ -4349,7 +4764,7 @@ mod tests {
         )
         .unwrap();
         let m2_sha = m2_val["manifest_sha256"].as_str().unwrap().to_string();
-        let m2_file = td.path().join("m2.json");
+        let m2_file = root.join("manifests/m2.json");
         fs::write(&m2_file, serde_json::to_vec_pretty(&m2_val).unwrap()).unwrap();
         archive_put_single(
             &root,

@@ -468,7 +468,10 @@ pub async fn run_bench_tune(
 ) -> Result<TuneReport> {
     let t_all = Instant::now();
     if cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is set; bench tune refused"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; bench tune refused",
+            cfg.stop_file_display()
+        )));
     }
     let probe_size = raw_size_bytes.clamp(1 << 20, 128 << 20);
     let provider = cfg.telemetry_provider_name().to_string();
@@ -1159,9 +1162,7 @@ pub async fn run_bench_tune(
             .context("tuned [transfer] failed schema validation")?;
         updated_cfg.validate()?;
         let rendered = toml::to_string_pretty(&doc)?;
-        let tmp_cfg = cfg_path.with_extension("toml.tune.tmp");
-        fs::write(&tmp_cfg, rendered)?;
-        fs::rename(&tmp_cfg, cfg_path)?;
+        crate::apfs::write_file_atomic_nofollow(cfg_path, rendered.as_bytes())?;
         wrote_config_path = Some(cfg_path.display().to_string());
     }
 

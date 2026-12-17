@@ -1984,7 +1984,7 @@ bucket = "testbucket"
 endpoint = "http://127.0.0.1:{port}"
 region = "us-east-1"
 prefix = "clobber/"
-force_path_style = true
+virtual_hosted_style = false
 [budget]
 min_host_free_bytes = "1MiB"
 "#
@@ -3778,14 +3778,12 @@ storage_class = "standard_ia"
         &[
             "pull",
             "archives/sealed/run.bin",
-            "--manifest-sha256",
-            &msha1,
             "--receipt",
             stub_receipt.to_str().unwrap(),
         ],
     );
     assert_eq!(pull_stub["ok"], 1);
-    assert_eq!(pull_stub["receipt"]["manifest_sha256"], msha1);
+    assert!(pull_stub["receipt"]["receipt_sha256"].as_str().unwrap().len() == 64);
     assert!(stub_receipt.is_file());
 
     let exp2 = run_cold_json(root, &["manifest", "export"]);
@@ -5274,5 +5272,406 @@ pack_enabled = false
 }
 
 
+#[test]
+fn cli_introspection_grouped_help_search_describe_and_explain() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
 
+    // 1. Grouped root --help stays compact and readable.
+    let help = run_cold(root, &["--help"]);
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("Start & Discover:"));
+    assert!(help_txt.contains("Transfer & Stubs:"));
+    assert!(help_txt.contains("Global Options:"));
+    assert!(!help_txt.contains("\n  code "), "deleted code subcommand must not appear in help");
 
+    // 2. Lean search across commands, config keys, and topics.
+    let sr = run_cold_json(root, &["search", "evict", "--limit", "8"]);
+    assert_eq!(sr["schema_version"], 1);
+    assert!(sr["hits"].as_array().unwrap().iter().any(|h| h["id"] == "push"));
+
+    let sr_ro = run_cold_json(root, &["search", "--kind", "cmd", "--capability", "read-only"]);
+    assert!(sr_ro["hits"].as_array().unwrap().len() >= 5);
+
+    // 3. Lean Clap-derived describe (compact index, per-command, config schema, globals).
+    let idx = run_cold_json(root, &["describe"]);
+    assert_eq!(idx["kind"], "command_index");
+    assert!(idx["count"].as_u64().unwrap() >= 60);
+
+    let d_push = run_cold_json(root, &["describe", "push"]);
+    assert_eq!(d_push["command"], "push");
+    assert_eq!(d_push["side_effects"]["dry_run_default"], true);
+    assert_eq!(d_push["side_effects"]["execute_flag"], "--execute");
+    assert_eq!(d_push["side_effects"]["respects_stop"], true);
+    assert!(
+        d_push["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["long"] == "--from-stdin"),
+        "describe push must reflect --from-stdin directly from Clap"
+    );
+    // Keep per-command describe compact (< 6 KiB pretty JSON).
+    assert!(
+        serde_json::to_string_pretty(&d_push).unwrap().len() < 6000,
+        "describe push JSON should stay lean"
+    );
+
+    let d_cfg = run_cold_json(root, &["describe", "config", "budget.hot_cap_bytes"]);
+    assert_eq!(d_cfg["keys"][0]["key"], "budget.hot_cap_bytes");
+
+    let d_glob = run_cold_json(root, &["describe", "--globals"]);
+    assert!(d_glob["global_options"].as_array().unwrap().len() >= 4);
+
+    // 4. Explain topics and live `explain path`.
+    let topics = run_cold_json(root, &["explain"]);
+    assert_eq!(topics["topics"].as_array().unwrap().len(), 6);
+    let card = run_cold_json(root, &["explain", "policies"]);
+    assert_eq!(card["topic"]["topic"], "policies");
+
+    setup_local_drive(root, "");
+    fs::create_dir_all(root.join("renders")).unwrap();
+    fs::write(root.join("renders/clip.mp4"), vec![b'A'; 4096]).unwrap();
+    let ep = run_cold_json(root, &["explain", "path", "renders/clip.mp4"]);
+    assert_eq!(ep["path"], "renders/clip.mp4");
+    assert_eq!(ep["state"], "hot");
+    assert_eq!(ep["policy"], "offload");
+    assert!(!ep["next_commands"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_composable_unix_ls_filters_and_from_stdin_piping() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_local_drive(root, "");
+    fs::create_dir_all(root.join("renders")).unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(root.join("renders/small.mp4"), vec![1u8; 4096]).unwrap();
+    fs::write(root.join("renders/big.mp4"), vec![2u8; 65536]).unwrap();
+    fs::write(root.join("renders/mid.mov"), vec![3u8; 16384]).unwrap();
+    fs::write(root.join("notes/readme.md"), b"# keep local\n").unwrap();
+
+    // Sort by size descending before --limit, filter by state/policy/glob/min-size, emit --paths-only.
+    let ls_out = run_cold(
+        root,
+        &[
+            "ls",
+            "--state",
+            "hot",
+            "--policy",
+            "offload",
+            "--glob",
+            "*.mp4",
+            "--min-size",
+            "10KiB",
+            "--sort",
+            "size",
+            "--limit",
+            "5",
+            "--paths-only",
+        ],
+    );
+    assert!(ls_out.status.success());
+    let paths_txt = String::from_utf8_lossy(&ls_out.stdout);
+    assert_eq!(paths_txt.trim(), "renders/big.mp4");
+
+    // Pipe paths into `push --from-stdin --evict --execute --json`.
+    let mut child = Command::new(cold_bin())
+        .current_dir(root)
+        .env("SWAPDRIVE_NO_TELEMETRY", "1")
+        .args(["push", "--from-stdin", "--evict", "--execute", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(paths_txt.as_bytes()).unwrap();
+    let push_out = child.wait_with_output().unwrap();
+    assert!(
+        push_out.status.success(),
+        "piped push failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+    let push_json: Value = serde_json::from_slice(&push_out.stdout).unwrap();
+    assert_eq!(push_json["evict_offloaded"].as_array().unwrap().len(), 1);
+    assert!(root.join("renders/big.mp4.offloaded").is_file());
+    assert!(root.join("renders/small.mp4").is_file(), "unselected file must stay hot");
+
+    // Pipe NUL-delimited stub path into `pull --from-stdin -0 --json`.
+    let stubs_nul = run_cold(root, &["ls", "--stubs-only", "--paths-only", "-0"]);
+    assert!(stubs_nul.status.success());
+    assert_eq!(stubs_nul.stdout, b"renders/big.mp4\0");
+
+    let mut pull_child = Command::new(cold_bin())
+        .current_dir(root)
+        .env("SWAPDRIVE_NO_TELEMETRY", "1")
+        .args(["pull", "--from-stdin", "-0", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pull_child.stdin.take().unwrap().write_all(&stubs_nul.stdout).unwrap();
+    let pull_out = pull_child.wait_with_output().unwrap();
+    assert!(pull_out.status.success());
+    let pull_json: Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(pull_json["ok"], 1);
+    assert!(root.join("renders/big.mp4").is_file());
+
+    // Empty stdin to `--from-stdin` must be a safe 0-target no-op (never widen to `.`).
+    let mut empty_push = Command::new(cold_bin())
+        .current_dir(root)
+        .env("SWAPDRIVE_NO_TELEMETRY", "1")
+        .args(["push", "--from-stdin", "--evict", "--execute", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(empty_push.stdin.take());
+    let empty_out = empty_push.wait_with_output().unwrap();
+    assert!(empty_out.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["matched_files"], 0);
+    assert!(root.join("renders/small.mp4").is_file());
+}
+
+#[test]
+fn cli_ux_fixes_secrets_stop_pin_external_archive_resilient_ls_and_unknown_keys() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let home = TempDir::new().unwrap();
+    setup_local_drive(root, "");
+
+    // 1. 8 normal repo files must NEVER trigger false-positive secret skips.
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("secretary.txt"), "Meeting minutes for Q4.\n").unwrap();
+    fs::write(root.join("passwords_ui.mp4"), vec![0u8; 4096]).unwrap();
+    fs::write(root.join("cookie_banner.png"), vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3]).unwrap();
+    fs::write(root.join("docs/auth.md"), "Pass `Authorization: Bearer your_token_here` in headers.\n").unwrap();
+    fs::write(root.join("docs/config.md"), "password: required for login form validation\n").unwrap();
+    fs::write(root.join("docs/api.md"), "Uses Basic fileSystemApi for local previews.\n").unwrap();
+    fs::write(root.join("docs/url.md"), "See https://username@example.com/docs for examples.\n").unwrap();
+    fs::write(root.join("README.md"), "# Normal repo\n").unwrap();
+
+    // Real secret files & contents MUST still be blocked.
+    fs::write(root.join(".env"), "APP_ENV=prod\n").unwrap();
+    fs::write(root.join("credentials.json"), "{\"ok\":true}\n").unwrap();
+    fs::write(
+        root.join("leaked_key.txt"),
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("leaked_token.txt"),
+        "export GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop\n",
+    )
+    .unwrap();
+
+    let push_dry = run_cold_json(root, &["push", ".", "--json"]);
+    // matched_files excludes secret-name files (.env, credentials.json); 8 normal + 2 content-leaks = 10 scanned.
+    assert_eq!(push_dry["matched_files"], 10);
+    // 2 secret-name + 2 secret-content = 4 skipped; all 8 normal files planned (packed into 1 pack object)!
+    assert_eq!(push_dry["skipped_secret_or_sqlite"], 4);
+    assert_eq!(push_dry["packed_files"], 8);
+    assert_eq!(push_dry["would_upload_objects"], 1);
+
+    // 2. `pin add` works under STOP AND accepts trailing slash on directories.
+    fs::create_dir_all(root.join("critical")).unwrap();
+    fs::write(root.join("critical/model.bin"), vec![9u8; 2048]).unwrap();
+    fs::create_dir_all(root.join(".swapdrive")).unwrap();
+    fs::write(root.join(".swapdrive/STOP"), "manual halt\n").unwrap();
+
+    let pin_ok = run_cold_json(
+        root,
+        &[
+            "pin",
+            "add",
+            "keep-critical",
+            "critical/",
+            "--ttl-hours",
+            "24",
+            "--reason",
+            "protect during stop",
+        ],
+    );
+    assert_eq!(pin_ok["path"], "critical");
+    fs::remove_file(root.join(".swapdrive/STOP")).unwrap();
+
+    // 3. `archive put` supports external files outside drive root with --logical-path.
+    let ext_dir = TempDir::new().unwrap();
+    let ext_file = ext_dir.path().join("release_v1.bin");
+    fs::write(&ext_file, vec![42u8; 4096]).unwrap();
+    let put_rep = run_cold_json(
+        root,
+        &[
+            "archive",
+            "put",
+            ext_file.to_str().unwrap(),
+            "--logical-path",
+            "releases/v1.bin",
+            "--execute",
+        ],
+    );
+    assert_eq!(put_rep["logical_path"], "releases/v1.bin");
+    assert_eq!(put_rep["bytes"], 4096);
+
+    // 4. `ls` flags 1 corrupt/relocated stub without aborting healthy entries.
+    fs::write(
+        root.join("bad_escape.bin.offloaded"),
+        r#"{"stub_version":1,"path":"../escape.bin","bytes":100,"sha256":"aaaa","key":"media/bad","encoding":"identity"}"#,
+    )
+    .unwrap();
+    let ls_res = run_cold_json(root, &["ls"]);
+    assert_eq!(ls_res["bad_stub_count"], 1);
+    assert!(ls_res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["state"] == "corrupt_stub" && e["path"] == "bad_escape.bin.offloaded"));
+    assert!(ls_res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["state"] == "hot" && e["path"] == "secretary.txt"));
+    fs::remove_file(root.join("bad_escape.bin.offloaded")).unwrap();
+
+    // 5. Real paths are NOT mangled to `<path>` in invalid_arg errors (while real tokens ARE redacted).
+    let bad_arg = run_cold(
+        root,
+        &["--json", "onboard", "--hot-cap", "/tmp/my_drive/badsize"],
+    );
+    assert_eq!(bad_arg.status.code(), Some(2));
+    let bad_json: Value = serde_json::from_slice(&bad_arg.stdout).unwrap();
+    assert!(
+        bad_json["error"].as_str().unwrap().contains("/tmp/my_drive/badsize"),
+        "real path must remain visible for debugging: {bad_json}"
+    );
+
+    // 6. Unknown config keys warn cleanly instead of hard-failing, and unrelated broken
+    // drives in drives.toml do not fail `doctor` on a healthy drive.
+    let cfg_txt = fs::read_to_string(root.join("swapdrive.toml")).unwrap();
+    assert!(cfg_txt.contains("[drive]\n"));
+    let cfg_txt = cfg_txt.replacen("[drive]\n", "[drive]\nfuture_unknown_flag = true\n", 1);
+    fs::write(root.join("swapdrive.toml"), cfg_txt).unwrap();
+
+    let val_rep = run_cold_json(root, &["config", "validate"]);
+    assert_eq!(val_rep["ok"], true);
+    assert!(val_rep["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w == "drive.future_unknown_flag"));
+
+    fs::create_dir_all(home.path().join(".config/swapdrive")).unwrap();
+    fs::write(
+        home.path().join(".config/swapdrive/drives.toml"),
+        format!(
+            "[drives]\ntestdrv = \"{}\"\nbroken_other = \"{}\"\n",
+            root.join("swapdrive.toml").display(),
+            ext_dir.path().display()
+        ),
+    )
+    .unwrap();
+    let doc_out = Command::new(cold_bin())
+        .current_dir(root)
+        .env("HOME", home.path())
+        .env("SWAPDRIVE_NO_TELEMETRY", "1")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "unrelated broken drive in drives.toml must not fail healthy drive doctor: {}",
+        String::from_utf8_lossy(&doc_out.stdout)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["healthy"], true);
+    assert!(doc_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "config_keys" && c["status"] == "warn"));
+}
+
+#[test]
+fn durability_security_ctime_rehash_backend_isolation_and_stub_binding() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_local_drive(root, "");
+
+    // 1. Same-size overwrite with preserved mtime (touch -r) must trigger re-hash via ctime_ns.
+    let f = root.join("same_size.bin");
+    let v1 = vec![0x11u8; 4096];
+    let v2 = vec![0x22u8; 4096];
+    fs::write(&f, &v1).unwrap();
+    let p1 = run_cold_json(root, &["push", "same_size.bin", "--execute"]);
+    assert_eq!(p1["uploaded_objects"], 1);
+    let orig_md = fs::metadata(&f).unwrap();
+    let orig_mtime = filetime_mtime(&orig_md);
+    // Replace bytes with identical size and restore mtime (ctime advances on write).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&f, &v2).unwrap();
+    set_mtime_secs(&f, orig_mtime);
+    let p2 = run_cold_json(root, &["push", "same_size.bin", "--execute"]);
+    assert_eq!(p2["hashed_files"], 1, "same-size touch-r edit must re-hash");
+    assert_eq!(p2["uploaded_objects"], 1, "new digest must be uploaded");
+
+    // 2. Switching backend bucket must invalidate cached remote_index (never skip upload).
+    let p3 = run_cold_json(
+        root,
+        &[
+            "--set",
+            "backend.bucket=other-bucket",
+            "--set",
+            "backend.local_path=.swapdrive/local-remote/other",
+            "push",
+            "same_size.bin",
+            "--execute",
+        ],
+    );
+    assert_eq!(p3["uploaded_objects"], 1, "new backend must upload fresh object");
+
+    // 3. Foreign-bucket stub must be refused on pull and verify.
+    let ev = run_cold_json(root, &["push", "same_size.bin", "--evict", "--execute"]);
+    assert_eq!(ev["evict_offloaded"].as_array().unwrap().len(), 1);
+    let stub_p = root.join("same_size.bin.offloaded");
+    let mut stub_doc: Value = serde_json::from_slice(&fs::read(&stub_p).unwrap()).unwrap();
+    stub_doc["bucket"] = serde_json::json!("foreign-bucket");
+    fs::write(&stub_p, serde_json::to_vec_pretty(&stub_doc).unwrap()).unwrap();
+
+    let bad_pull = run_cold(root, &["--json", "pull", "same_size.bin"]);
+    assert_eq!(bad_pull.status.code(), Some(2));
+    let bad_ver = run_cold(root, &["--json", "verify"]);
+    assert!(!bad_ver.status.success());
+
+    // 4. `rm <file>.offloaded` must NEVER delete a live hot `<file>` sitting alongside it.
+    stub_doc["bucket"] = serde_json::json!("test-bucket");
+    fs::write(&stub_p, serde_json::to_vec_pretty(&stub_doc).unwrap()).unwrap();
+    fs::write(&f, &v2).unwrap();
+    let rm_stub = run_cold_json(root, &["rm", "same_size.bin.offloaded", "--execute"]);
+    assert_eq!(rm_stub["removed_stubs"].as_array().unwrap().len(), 1);
+    assert!(f.is_file(), "rm <file>.offloaded must leave live hot file untouched");
+    assert!(!stub_p.exists());
+}
+
+fn filetime_mtime(md: &fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (md.mtime(), md.mtime_nsec())
+}
+
+fn set_mtime_secs(p: &Path, (sec, nsec): (i64, i64)) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+    let times = [
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0, "utimensat failed");
+}

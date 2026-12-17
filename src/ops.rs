@@ -1,6 +1,6 @@
 use crate::apfs::{
-    fsync_dir, host_free_bytes, mtime_ns, place_file_no_clobber, private_bytes, reflink_or_copy,
-    safe_rel_path, set_mtime_ns, FileLock,
+    ctime_ns, fsync_dir, host_free_bytes, mtime_ns, place_file_no_clobber, private_bytes,
+    reflink_or_copy, safe_rel_path, set_mtime_ns, FileLock,
 };
 use crate::config::{EvictionOrder, LayoutMode, SwapConfig};
 use crate::db::{HashRecord, MirrorRecord, StateDb};
@@ -100,7 +100,10 @@ pub(crate) async fn run_sync_inner(
 ) -> Result<SyncReport> {
     let t0 = Instant::now();
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing sync"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing sync",
+            cfg.stop_file_display()
+        )));
     }
     let lease_scope = if targets.is_empty() {
         "mirrors".to_string()
@@ -114,13 +117,37 @@ pub(crate) async fn run_sync_inner(
     };
 
     let only_mirror_policy = targets.is_empty();
+    if !only_mirror_policy && !restore_missing {
+        let norm_targets = normalize_targets(root, targets)?;
+        for t in &norm_targets {
+            if t == "." {
+                continue;
+            }
+            let abs = root.join(t);
+            let stub_abs = stub_path_for(&abs, &cfg.drive.stub_suffix);
+            let abs_md = check_path_accessible(&abs, t)?;
+            let stub_md = check_path_accessible(&stub_abs, t)?;
+            if abs_md.is_none() && stub_md.is_none() {
+                return Err(SwapError::missing(format!(
+                    "no file, directory, or stub at {t}"
+                )));
+            }
+        }
+    }
     if only_mirror_policy && !cfg.has_mirror_config() && !restore_missing {
+        let cfg_name = if root.join("swapdrive.toml").is_file() {
+            "swapdrive.toml"
+        } else if root.join("cold.toml").is_file() {
+            "cold.toml"
+        } else {
+            "swapdrive.toml"
+        };
         return Ok(SyncReport {
             drive: cfg.drive.name.clone(),
             execute,
-            note: Some(
-                "no budget.mirror_paths or policy.rules with action=\"mirror\" configured; pass explicit paths or add mirror_paths in swapdrive.toml".into(),
-            ),
+            note: Some(format!(
+                "no budget.mirror_paths or policy.rules with action=\"mirror\" configured; pass explicit paths or add mirror_paths in {cfg_name}"
+            )),
             push: None,
             restore: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -174,9 +201,10 @@ async fn restore_missing_mirrors(
 ) -> Result<SyncRestoreSummary> {
     let norm_targets = normalize_targets(root, targets)?;
     let db_opt = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))?;
+    let backend_id = cfg.backend_identity_key(root);
     let all_mirrors = match db_opt {
-        Some(d) => d.load_all_mirrors()?,
-        None => Vec::new(),
+        Some(d) if d.remote_matches_backend(&backend_id) => d.load_all_mirrors()?,
+        _ => Vec::new(),
     };
     let suffix = &cfg.drive.stub_suffix;
     let mut missing: Vec<MirrorRecord> = Vec::new();
@@ -360,7 +388,7 @@ async fn restore_missing_mirrors(
                             let _ = set_mtime_ns(&part, s.mtime_ns);
                             let _ = fs::set_permissions(
                                 &part,
-                                fs::Permissions::from_mode(s.mode & 0o7777),
+                                fs::Permissions::from_mode(s.mode & 0o777),
                             );
                             if !place_file_no_clobber(&part, &dest)? {
                                 let _ = fs::remove_file(&part);
@@ -376,6 +404,7 @@ async fn restore_missing_mirrors(
                                     rel_path: norm_rel,
                                     size: md.size(),
                                     mtime_ns: mtime_ns(&md),
+                                    ctime_ns: ctime_ns(&md),
                                     ino: md.ino(),
                                     dev: md.dev(),
                                     sha256: s.sha256,
@@ -579,7 +608,7 @@ async fn restore_one_mirror(
     }
 
     let _ = set_mtime_ns(&part, rec.mtime_ns);
-    let _ = fs::set_permissions(&part, fs::Permissions::from_mode(rec.mode & 0o7777));
+    let _ = fs::set_permissions(&part, fs::Permissions::from_mode(rec.mode & 0o777));
     match place_file_no_clobber(&part, &dest) {
         Ok(true) => {}
         Ok(false) => {
@@ -598,6 +627,7 @@ async fn restore_one_mirror(
         rel_path: norm_rel,
         size: md.size(),
         mtime_ns: mtime_ns(&md),
+        ctime_ns: ctime_ns(&md),
         ino: md.ino(),
         dev: md.dev(),
         sha256: rec.sha256.clone(),
@@ -664,7 +694,10 @@ pub(crate) fn run_gc_inner(
 ) -> Result<GcReport> {
     let t0 = Instant::now();
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing gc"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing gc",
+            cfg.stop_file_display()
+        )));
     }
     let _lock = if execute && !already_locked {
         Some(acquire_write_lease(root, cfg, "gc", "housekeeping")?)
@@ -854,6 +887,12 @@ pub struct AutoReport {
     pub enforce: EnforceReport,
     pub gc: GcReport,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unreadable_paths: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 fn round_usd_4(v: f64) -> f64 {
@@ -916,9 +955,16 @@ async fn run_push_cold_inner(
     let shortfall = need.saturating_sub(plan.plannable_private_bytes);
 
     let db_opt = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))?;
-    let indexed_remote_bytes = match &db_opt {
-        Some(d) => d.remote_summary().map(|(_, b)| b).unwrap_or(0),
-        None => 0,
+    let backend_matches = db_opt
+        .as_ref()
+        .is_some_and(|d| d.remote_matches_backend(&cfg.backend_identity_key(root)));
+    let indexed_remote_bytes = if backend_matches {
+        match &db_opt {
+            Some(d) => d.remote_summary().map(|(_, b)| b).unwrap_or(0),
+            None => 0,
+        }
+    } else {
+        0
     };
 
     if used <= cap {
@@ -1119,18 +1165,20 @@ async fn run_push_cold_inner(
         }
 
         if let Some(h) = hash_map.get(&f.rel_path) {
-            if h.size == f.logical_bytes && h.mtime_ns == f.mtime_ns && h.ino == f.ino {
+            if h.matches_stat(f.logical_bytes, f.mtime_ns, f.ctime_ns, f.ino, f.dev) {
                 if h.is_secret || (cfg.scan.skip_sqlite && h.is_sqlite) {
                     note_blocked();
                     continue;
                 }
-                if let Some(ref db) = db_opt {
-                    if let Some(loc) =
-                        db.find_remote_for_path_or_sha(&f.rel_path, &h.sha256, require_exact)?
-                    {
-                        if loc.bytes == f.logical_bytes {
-                            // Already in remote_index; enforce handles eviction without re-uploading.
-                            continue;
+                if backend_matches {
+                    if let Some(ref db) = db_opt {
+                        if let Some(loc) =
+                            db.find_remote_for_path_or_sha(&f.rel_path, &h.sha256, require_exact)?
+                        {
+                            if loc.bytes == f.logical_bytes {
+                                // Already in remote_index; enforce handles eviction without re-uploading.
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1210,7 +1258,7 @@ async fn run_push_cold_inner(
         let buf_bytes = cfg.hash.buffer_bytes.as_usize();
         let hash_for = |f: &ScannedFile| -> Option<String> {
             if let Some(h) = hash_map.get(&f.rel_path) {
-                if h.size == f.logical_bytes && h.mtime_ns == f.mtime_ns && h.ino == f.ino {
+                if h.matches_stat(f.logical_bytes, f.mtime_ns, f.ctime_ns, f.ino, f.dev) {
                     return Some(h.sha256.clone());
                 }
             }
@@ -1384,9 +1432,10 @@ async fn run_push_cold_inner(
 
     let push = if execute && !selected_paths.is_empty() {
         if cfg.is_stop_present(root) {
-            return Err(SwapError::refused(
-                "STOP file is present; refusing auto --push-cold",
-            ));
+            return Err(SwapError::stopped(format!(
+                "STOP file is present at {}; refusing auto --push-cold",
+                cfg.stop_file_display()
+            )));
         }
         Some(
             run_push_inner(
@@ -1455,7 +1504,10 @@ pub async fn run_auto(
 ) -> Result<AutoReport> {
     let t0 = Instant::now();
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing auto"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing auto",
+            cfg.stop_file_display()
+        )));
     }
     let _lock = if execute {
         Some(acquire_write_lease(root, cfg, "auto", "*")?)
@@ -1487,6 +1539,7 @@ pub async fn run_auto(
 
     let enforce = run_enforce_inner(root, cfg, execute, max_bytes_override, true).await?;
     let gc = run_gc_inner(root, cfg, execute, stale_secs, true)?;
+    let unreadable_paths = enforce.unreadable_paths;
 
     Ok(AutoReport {
         drive: cfg.drive.name.clone(),
@@ -1497,6 +1550,7 @@ pub async fn run_auto(
         enforce,
         gc,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        unreadable_paths,
     })
 }
 
@@ -1541,12 +1595,58 @@ pub async fn run_pull_dry_run(
     targets: &[String],
     max_ia_bytes_override: Option<u64>,
 ) -> Result<PullDryRunReport> {
-    let stubs = collect_pull_stubs(root, cfg, targets);
+    let stubs = collect_pull_stubs(root, cfg, targets)?;
     if stubs.is_empty() {
         return Err(SwapError::refused(
             "nothing to pull: no .offloaded stub found under the given paths",
         ));
     }
+
+    let dp = crate::paths::DrivePaths::from_config(root, cfg);
+    enum DryReadOutcome {
+        AlreadyPresent,
+        Invalid,
+        Refused(String),
+        Parsed(Box<OffloadStub>),
+    }
+    let read_one = |sp: &PathBuf| -> DryReadOutcome {
+        if !sp.is_file() {
+            if let Some(real) = real_path_from_stub(sp, &cfg.drive.stub_suffix) {
+                if real.is_file() {
+                    return DryReadOutcome::AlreadyPresent;
+                }
+            }
+            return DryReadOutcome::Invalid;
+        }
+        let Some(s) = OffloadStub::read(sp) else {
+            return DryReadOutcome::Invalid;
+        };
+        if let Err(why) = dp.validate_stub_restore_target(cfg, sp, &s.path, Some(&s.key)) {
+            let disp = sp
+                .strip_prefix(root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| sp.display().to_string());
+            return DryReadOutcome::Refused(format!(
+                "refusing pull of invalid stub {disp}: {why}"
+            ));
+        }
+        if let Err(why) = crate::engine::check_stub_bucket_match(cfg, &s) {
+            let disp = sp
+                .strip_prefix(root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| sp.display().to_string());
+            return DryReadOutcome::Refused(format!(
+                "refusing pull of foreign-bucket stub {disp}: {why}"
+            ));
+        }
+        DryReadOutcome::Parsed(Box::new(s))
+    };
+    let outcomes: Vec<DryReadOutcome> = if stubs.len() >= 16 {
+        let pool = crate::paths::shared_rayon_pool(cfg.effective_walk_threads())?;
+        pool.install(|| stubs.par_iter().map(read_one).collect())
+    } else {
+        stubs.iter().map(read_one).collect()
+    };
 
     let mut invalid_stubs = 0usize;
     let mut already_present = 0usize;
@@ -1556,30 +1656,24 @@ pub async fn run_pull_dry_run(
     let mut pack_counts: HashMap<String, usize> = HashMap::new();
     let mut parsed_list: Vec<(OffloadStub, bool)> = Vec::with_capacity(stubs.len());
 
-    for sp in &stubs {
-        if !sp.is_file() {
-            if let Some(real) = real_path_from_stub(sp, &cfg.drive.stub_suffix) {
-                if real.is_file() {
-                    already_present += 1;
-                    continue;
+    for outcome in outcomes {
+        match outcome {
+            DryReadOutcome::AlreadyPresent => already_present += 1,
+            DryReadOutcome::Invalid => invalid_stubs += 1,
+            DryReadOutcome::Refused(msg) => return Err(SwapError::refused(msg)),
+            DryReadOutcome::Parsed(s) => {
+                let s = *s;
+                total_logical_bytes = total_logical_bytes.saturating_add(s.bytes);
+                let is_dup = !seen_sha.insert(s.sha256.clone());
+                if !is_dup {
+                    unique_sha_bytes = unique_sha_bytes.saturating_add(s.bytes);
+                    if s.encoding == "pack" {
+                        *pack_counts.entry(s.key.clone()).or_insert(0) += 1;
+                    }
                 }
-            }
-            invalid_stubs += 1;
-            continue;
-        }
-        let Some(s) = OffloadStub::read(sp) else {
-            invalid_stubs += 1;
-            continue;
-        };
-        total_logical_bytes = total_logical_bytes.saturating_add(s.bytes);
-        let is_dup = !seen_sha.insert(s.sha256.clone());
-        if !is_dup {
-            unique_sha_bytes = unique_sha_bytes.saturating_add(s.bytes);
-            if s.encoding == "pack" {
-                *pack_counts.entry(s.key.clone()).or_insert(0) += 1;
+                parsed_list.push((s, is_dup));
             }
         }
-        parsed_list.push((s, is_dup));
     }
 
     let ia_probe_items: Vec<(String, String, u64, Option<String>)> = parsed_list
@@ -1645,6 +1739,31 @@ pub async fn run_pull_dry_run(
 
 // ---------- Inspect & Safe Stub Ops (`ls`, `info`, `mv`, `rm`) ----------
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum LsSort {
+    #[default]
+    Path,
+    Size,
+    Private,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LsFilter {
+    pub stubs_only: bool,
+    pub state: Option<String>,
+    pub policy: Option<String>,
+    pub globs: Vec<String>,
+    pub min_bytes: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub sort: LsSort,
+    pub desc: Option<bool>,
+    pub limit: usize,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LsEntry {
     pub path: String,
@@ -1657,6 +1776,8 @@ pub struct LsEntry {
     pub range_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1667,28 +1788,58 @@ pub struct LsReport {
     pub hot_count: usize,
     pub mirrored_count: usize,
     pub offloaded_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub bad_stub_count: usize,
     pub entries: Vec<LsEntry>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unreadable_paths: u64,
 }
 
-pub fn run_ls(
+pub fn run_ls_filtered(
     root: &Path,
     cfg: &SwapConfig,
     targets: &[String],
-    stubs_only: bool,
-    limit: usize,
+    filter: &LsFilter,
 ) -> Result<LsReport> {
     let _read_lock = acquire_read_lock(root, cfg);
     let norm_targets = normalize_targets(root, targets)?;
-    let scan = scan_drive_targets(root, cfg, &norm_targets, !stubs_only, true, 0)?;
+    let glob_filter = if filter.globs.is_empty() {
+        None
+    } else {
+        Some(build_globset(&filter.globs)?)
+    };
+    let only_stubs = filter.stubs_only
+        || matches!(
+            filter.state.as_deref(),
+            Some("offloaded") | Some("corrupt_stub")
+        );
     let db_opt = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))?;
+    let backend_id = cfg.backend_identity_key(root);
     let mirrors: HashMap<String, MirrorRecord> = match &db_opt {
-        Some(d) => d
+        Some(d) if d.remote_matches_backend(&backend_id) => d
             .load_all_mirrors()?
             .into_iter()
             .map(|m| (m.rel_path.clone(), m))
             .collect(),
-        None => HashMap::new(),
+        _ => HashMap::new(),
     };
+    if !norm_targets.is_empty() && !norm_targets.iter().any(|t| t == ".") {
+        for t in &norm_targets {
+            let abs = root.join(t);
+            let stub_abs = stub_path_for(&abs, &cfg.drive.stub_suffix);
+            let abs_md = check_path_accessible(&abs, t)?;
+            let stub_md = check_path_accessible(&stub_abs, t)?;
+            let in_mirrors = mirrors
+                .keys()
+                .any(|k| k == t || k.starts_with(&format!("{t}/")));
+            if abs_md.is_none() && stub_md.is_none() && !in_mirrors {
+                return Err(SwapError::missing(format!(
+                    "no file, directory, or stub at {t}"
+                )));
+            }
+        }
+    }
+    let scan = scan_drive_targets(root, cfg, &norm_targets, !only_stubs, true, 0)?;
     let pins = match &db_opt {
         Some(d) => d.pins_list(true)?,
         None => Vec::new(),
@@ -1699,8 +1850,9 @@ pub fn run_ls(
     let mut hot_count = 0usize;
     let mut mirrored_count = 0usize;
     let mut offloaded_count = 0usize;
+    let mut bad_stub_count = 0usize;
 
-    if !stubs_only {
+    if !only_stubs {
         for f in scan.files {
             let pm = guard.policy_for(root, &f.rel_path, f.logical_bytes);
             let m = mirrors.get(&f.rel_path);
@@ -1730,6 +1882,7 @@ pub fn run_ls(
                     encoding: m.map(|mr| mr.encoding.clone()),
                     range_ready,
                     key: m.map(|mr| mr.object_key.clone()),
+                    error: None,
                 },
             );
         }
@@ -1737,7 +1890,40 @@ pub fn run_ls(
 
     for st in scan.stubs {
         let parsed = st.stub;
-        let rel = st.target_rel;
+        let stub_err: Option<String> = if let Some(ref s) = parsed {
+            let stub_abs = root.join(&st.rel_path);
+            match guard
+                .drive_paths
+                .validate_stub_restore_target(cfg, &stub_abs, &s.path, Some(&s.key))
+            {
+                Ok(_) => crate::engine::check_stub_bucket_match(cfg, s).err(),
+                Err(why) => Some(why.to_string()),
+            }
+        } else {
+            Some("unreadable or invalid stub JSON".to_string())
+        };
+        if let Some(why) = stub_err {
+            bad_stub_count += 1;
+            by_path.insert(
+                st.rel_path.clone(),
+                LsEntry {
+                    path: st.rel_path,
+                    state: "corrupt_stub".into(),
+                    policy: "keep".into(),
+                    bytes: parsed.as_ref().map(|s| s.bytes).unwrap_or(0),
+                    private_bytes: 0,
+                    encoding: parsed.as_ref().map(|s| s.encoding.clone()),
+                    range_ready: false,
+                    key: parsed.map(|s| s.key),
+                    error: Some(why),
+                },
+            );
+            continue;
+        }
+        let rel = parsed
+            .as_ref()
+            .map(|s| s.path.clone())
+            .unwrap_or(st.target_rel);
         let bytes = parsed.as_ref().map(|s| s.bytes).unwrap_or(0);
         let pm = guard.policy_for(root, &rel, bytes);
         let rr = parsed
@@ -1767,26 +1953,84 @@ pub fn run_ls(
                     encoding: parsed.as_ref().map(|s| s.encoding.clone()),
                     range_ready: rr,
                     key: parsed.map(|s| s.key),
+                    error: None,
                 },
             );
         }
     }
 
-    let total_entries = by_path.len();
-    let entries: Vec<LsEntry> = if limit > 0 {
-        by_path.into_values().take(limit).collect()
-    } else {
-        by_path.into_values().collect()
-    };
+    let mut filtered: Vec<LsEntry> = by_path
+        .into_values()
+        .filter(|e| {
+            if let Some(ref want_state) = filter.state {
+                if !e.state.eq_ignore_ascii_case(want_state) {
+                    return false;
+                }
+            }
+            if let Some(ref want_pol) = filter.policy {
+                if !e.policy.eq_ignore_ascii_case(want_pol) {
+                    return false;
+                }
+            }
+            if let Some(min_b) = filter.min_bytes {
+                if e.bytes < min_b {
+                    return false;
+                }
+            }
+            if let Some(max_b) = filter.max_bytes {
+                if e.bytes > max_b {
+                    return false;
+                }
+            }
+            if let Some(ref gs) = glob_filter {
+                let fname = Path::new(&e.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&e.path);
+                if !gs.is_match(&e.path) && !gs.is_match(fname) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let descending = filter
+        .desc
+        .unwrap_or(matches!(filter.sort, LsSort::Size | LsSort::Private));
+    match filter.sort {
+        LsSort::Path => {
+            if descending {
+                filtered.sort_by(|a, b| b.path.cmp(&a.path));
+            }
+        }
+        LsSort::Size => filtered.sort_by(|a, b| {
+            let ord = a.bytes.cmp(&b.bytes);
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| a.path.cmp(&b.path))
+        }),
+        LsSort::Private => filtered.sort_by(|a, b| {
+            let ord = a.private_bytes.cmp(&b.private_bytes);
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| a.path.cmp(&b.path))
+        }),
+    }
+
+    let total_entries = filtered.len();
+    if filter.limit > 0 && filtered.len() > filter.limit {
+        filtered.truncate(filter.limit);
+    }
 
     Ok(LsReport {
         drive: cfg.drive.name.clone(),
         total_entries,
-        shown_entries: entries.len(),
+        shown_entries: filtered.len(),
         hot_count,
         mirrored_count,
         offloaded_count,
-        entries,
+        bad_stub_count,
+        entries: filtered,
+        unreadable_paths: scan.excluded.unreadable,
     })
 }
 
@@ -1822,8 +2066,87 @@ pub struct InfoReport {
     pub synced_at: Option<String>,
 }
 
+pub(crate) fn content_protection_reason(
+    cfg: &SwapConfig,
+    abs: &Path,
+    logical_bytes: u64,
+    secret_re: Option<&regex::bytes::Regex>,
+) -> Option<&'static str> {
+    use std::io::Read;
+    let want_default_secret = secret_re.is_none()
+        && !cfg.scan.secret_content_regex.trim().is_empty()
+        && cfg.scan.secret_content_scan_max_bytes.0 > 0
+        && cfg.scan.secret_content_regex == crate::config::DEFAULT_SECRET_CONTENT_REGEX;
+    let want_custom_secret = secret_re.is_none()
+        && !want_default_secret
+        && !cfg.scan.secret_content_regex.trim().is_empty()
+        && cfg.scan.secret_content_scan_max_bytes.0 > 0;
+    if !cfg.scan.skip_sqlite && secret_re.is_none() && !want_default_secret && !want_custom_secret {
+        return None;
+    }
+    let max_scan = cfg.scan.secret_content_scan_max_bytes.as_usize().max(16);
+    let to_read = max_scan.min(logical_bytes as usize);
+    if to_read == 0 {
+        return None;
+    }
+    let mut f = crate::apfs::open_nofollow_readonly(abs).ok()?;
+    // Probe first 512 bytes first: detect SQLite magic immediately and skip regex compilation &
+    // 1 MiB scans on binary media (`.mp4`, `.png`, `.parquet`, etc.) during metadata-oriented `info`.
+    let mut probe = [0u8; 512];
+    let probe_len = to_read.min(probe.len());
+    let pn = f.read(&mut probe[..probe_len]).ok()?;
+    let pslice = &probe[..pn];
+    if cfg.scan.skip_sqlite && pslice.starts_with(crate::hash::SQLITE_MAGIC) {
+        return Some("SQLite database (scan.skip_sqlite=true)");
+    }
+    if secret_re.is_none() && !want_default_secret && !want_custom_secret {
+        return None;
+    }
+    if (want_default_secret || secret_re.is_some()) && crate::hash::is_likely_binary_header(pslice)
+    {
+        return None;
+    }
+    let compiled_holder = if secret_re.is_none() {
+        crate::config::compile_secret_content_regex(&cfg.scan.secret_content_regex).ok()
+    } else {
+        None
+    };
+    let re = secret_re.or(compiled_holder.as_deref())?;
+    if to_read <= pn {
+        return re
+            .is_match(pslice)
+            .then_some("secret content excluded (scan.secret_content_regex)");
+    }
+    let mut buf = Vec::with_capacity(to_read);
+    buf.extend_from_slice(pslice);
+    let mut rem = vec![0u8; to_read - pn];
+    let rn = f.read(&mut rem).ok()?;
+    buf.extend_from_slice(&rem[..rn]);
+    if re.is_match(&buf) {
+        return Some("secret content excluded (scan.secret_content_regex)");
+    }
+    None
+}
+
+/// Case-insensitive suffix stripper so macOS APFS case-folding (`.OFFLOADED`) never bypasses
+/// stub recognition, locking, or protected control-path checks.
+pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_empty() || s.len() < suffix.len() {
+        return None;
+    }
+    let split = s.len() - suffix.len();
+    if !s.is_char_boundary(split) {
+        return None;
+    }
+    if s[split..].eq_ignore_ascii_case(suffix) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
+
 fn strip_suffix_rel(rel: &str, suffix: &str) -> String {
-    rel.strip_suffix(suffix).unwrap_or(rel).to_string()
+    strip_suffix_ci(rel, suffix).unwrap_or(rel).to_string()
 }
 
 pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoReport> {
@@ -1837,21 +2160,45 @@ pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoR
     let (norm_rel, abs) = safe_rel_path(root, &base_rel)
         .ok_or_else(|| SwapError::refused("target path escapes drive root or traverses symlink"))?;
     let stub_abs = stub_path_for(&abs, &cfg.drive.stub_suffix);
-    let has_file = abs.is_file();
-    let stub_opt = if stub_abs.is_file() {
-        OffloadStub::read(&stub_abs)
+    let abs_md = check_path_accessible(&abs, &norm_rel)?;
+    let stub_md = check_path_accessible(&stub_abs, &norm_rel)?;
+    let has_file = abs_md.as_ref().is_some_and(|m| m.is_file());
+    let is_dir = !has_file && abs_md.as_ref().is_some_and(|m| m.is_dir());
+    let stub_opt = if stub_md.as_ref().is_some_and(|m| m.is_file()) {
+        let s = OffloadStub::read(&stub_abs);
+        if let Some(ref st) = s {
+            if let Err(why) = crate::engine::validate_stub_restore_target(
+                root,
+                Some(cfg),
+                &cfg.drive.stub_suffix,
+                &stub_abs,
+                &st.path,
+                Some(&st.key),
+                None,
+            ) {
+                return Err(SwapError::refused(why));
+            }
+        }
+        s
     } else {
         None
     };
+    // Resolve canonical on-disk casing when targeting a healthy stub via APFS case-folding
+    // (e.g. `DATA.BIN.OFFLOADED` -> `data.bin`) so DB lookups and reported path match on-disk state.
+    let norm_rel = stub_opt
+        .as_ref()
+        .map(|s| s.path.clone())
+        .unwrap_or(norm_rel);
 
     let db_opt = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))?;
     let hash_opt = match &db_opt {
         Some(d) => d.find_hash(&norm_rel)?,
         None => None,
     };
+    let backend_id = cfg.backend_identity_key(root);
     let mirror_opt = match &db_opt {
-        Some(d) => d.find_mirror(&norm_rel)?,
-        None => None,
+        Some(d) if d.remote_matches_backend(&backend_id) => d.find_mirror(&norm_rel)?,
+        _ => None,
     };
     let pins = match &db_opt {
         Some(d) => d.pins_list(true)?,
@@ -1859,10 +2206,49 @@ pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoR
     };
     let guard = Guard::build_with_open(root, cfg, &pins, false)?;
 
-    let (logical_bytes, priv_bytes) = if has_file {
-        let md = fs::symlink_metadata(&abs)?;
-        let pb = private_bytes(&abs, &md, cfg.scan.tiny_file_delayed_alloc_bytes.as_u64());
+    let local_md = if has_file {
+        Some(fs::symlink_metadata(&abs)?)
+    } else {
+        None
+    };
+    let valid_hash_opt = match (&hash_opt, &local_md) {
+        (Some(h), Some(md))
+            if h.matches_stat(
+                md.len(),
+                crate::apfs::mtime_ns(md),
+                crate::apfs::ctime_ns(md),
+                md.ino(),
+                md.dev(),
+            ) =>
+        {
+            Some(h.clone())
+        }
+        (Some(h), None) => Some(h.clone()),
+        _ => None,
+    };
+    let remote_opt = match &db_opt {
+        Some(d) if d.remote_matches_backend(&backend_id) => {
+            let by_path = d.find_remote_by_rel_path(&norm_rel)?;
+            if by_path.is_some() || matches!(cfg.layout.mode, LayoutMode::Readable) {
+                by_path
+            } else if let Some(ref h) = valid_hash_opt {
+                d.find_remote_for_path_or_sha(&norm_rel, &h.sha256, false)?
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let (logical_bytes, priv_bytes) = if let Some(ref md) = local_md {
+        let pb = private_bytes(&abs, md, cfg.scan.tiny_file_delayed_alloc_bytes.as_u64());
         (md.len(), pb)
+    } else if is_dir {
+        if let Err(e) = fs::read_dir(&abs) {
+            return Err(anyhow::Error::new(e).context(format!("cannot read directory {norm_rel}")));
+        }
+        let sub = scan_drive_targets(root, cfg, std::slice::from_ref(&norm_rel), false, false, 0)?;
+        (sub.total_logical_bytes, sub.total_private_bytes)
     } else if let Some(ref s) = stub_opt {
         (s.bytes, 0)
     } else if let Some(ref m) = mirror_opt {
@@ -1871,19 +2257,74 @@ pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoR
         (0, 0)
     };
 
-    let state = match (has_file, stub_opt.is_some(), mirror_opt.is_some()) {
-        (true, true, _) => "both",
-        (true, false, true) => "mirrored",
-        (true, false, false) => "hot",
-        (false, true, _) => "offloaded",
-        (false, false, true) => "mirror_missing_local",
-        (false, false, false) => "missing",
+    let state = match (has_file, is_dir, stub_opt.is_some(), mirror_opt.is_some()) {
+        (true, _, true, _) => "both",
+        (true, _, false, true) => "mirrored",
+        (true, _, false, false) => "hot",
+        (false, true, _, _) => "directory",
+        (false, false, true, _) => "offloaded",
+        (false, false, false, true) => "mirror_missing_local",
+        (false, false, false, false) => "missing",
     };
 
     let pm = guard.policy_for(root, &norm_rel, logical_bytes);
-    let why_keep = guard
+    let mut policy_str = pm.action.as_str().to_string();
+    let mut policy_reason = pm.reason.to_string();
+    let mut why_keep = guard
         .why_keep_sized(root, &norm_rel, logical_bytes)
         .map(String::from);
+
+    let segs: Vec<&str> = norm_rel.split('/').collect();
+    if guard.is_hardcoded(root, &norm_rel) {
+        policy_str = "keep".to_string();
+        policy_reason = "hardcoded never-offload control file".to_string();
+        why_keep = Some(policy_reason.clone());
+    } else if segs
+        .iter()
+        .any(|seg| cfg.scan.exclude_dir_names.iter().any(|d| d.eq_ignore_ascii_case(seg)))
+    {
+        policy_str = "keep".to_string();
+        policy_reason = "excluded directory (scan.exclude_dir_names)".to_string();
+        why_keep = Some(policy_reason.clone());
+    } else if cfg.scan.exclude_paths.iter().any(|ep| {
+        let n = ep.trim_start_matches("./").trim_end_matches('/').to_ascii_lowercase();
+        let rl = norm_rel.to_ascii_lowercase();
+        !n.is_empty() && (rl == n || rl.starts_with(&format!("{n}/")))
+    }) {
+        policy_str = "keep".to_string();
+        policy_reason = "excluded by scan.exclude_paths".to_string();
+        why_keep = Some(policy_reason.clone());
+    } else if has_file {
+        let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let scanner_why = if !cfg.scan.secret_name_regex.trim().is_empty()
+            && crate::config::SecretNameMatcher::compile(&cfg.scan.secret_name_regex)
+                .map(|m| m.is_match_path(&norm_rel))
+                .unwrap_or(false)
+        {
+            Some("excluded by scan.secret_name_regex")
+        } else if !cfg.scan.volatile_name_regex.trim().is_empty()
+            && crate::config::VolatileNameMatcher::compile(&cfg.scan.volatile_name_regex)
+                .map(|m| m.is_match(fname))
+                .unwrap_or(false)
+        {
+            Some("excluded by scan.volatile_name_regex")
+        } else if let Some(ref h) = valid_hash_opt {
+            if cfg.scan.skip_sqlite && h.is_sqlite {
+                Some("SQLite database (scan.skip_sqlite=true)")
+            } else if h.is_secret {
+                Some("secret content excluded (scan.secret_content_regex)")
+            } else {
+                None
+            }
+        } else {
+            content_protection_reason(cfg, &abs, logical_bytes, None)
+        };
+        if let Some(why) = scanner_why {
+            policy_str = "keep".to_string();
+            policy_reason = why.to_string();
+            why_keep = Some(why.to_string());
+        }
+    }
 
     let (sha256, object_key, encoding, member, pack_offset, pack_length, pack_codec, offloaded_at) =
         if let Some(s) = stub_opt {
@@ -1908,17 +2349,32 @@ pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoR
                 m.pack_codec.clone(),
                 None,
             )
+        } else if let Some(ref h) = valid_hash_opt {
+            if let Some(r) = remote_opt.as_ref().filter(|r| r.sha256 == h.sha256) {
+                (
+                    Some(h.sha256.clone()),
+                    Some(r.object_key.clone()),
+                    Some(r.encoding.clone()),
+                    r.member.clone(),
+                    r.pack_offset,
+                    r.pack_length,
+                    r.pack_codec.clone(),
+                    None,
+                )
+            } else {
+                (
+                    Some(h.sha256.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
         } else {
-            (
-                hash_opt.map(|h| h.sha256),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            (None, None, None, None, None, None, None, None)
         };
 
     let range_ready = encoding.as_deref() == Some("pack")
@@ -1926,12 +2382,18 @@ pub fn run_info(root: &Path, cfg: &SwapConfig, raw_target: &str) -> Result<InfoR
         && pack_offset.is_some()
         && pack_length == Some(logical_bytes);
 
+    let report_path = if state == "missing" {
+        crate::error::redact_sensitive(&norm_rel)
+    } else {
+        norm_rel
+    };
+
     Ok(InfoReport {
         drive: cfg.drive.name.clone(),
-        path: norm_rel,
+        path: report_path,
         state: state.into(),
-        policy: pm.action.as_str().into(),
-        policy_reason: pm.reason.into(),
+        policy: policy_str,
+        policy_reason,
         why_keep,
         logical_bytes,
         private_bytes: priv_bytes,
@@ -1957,9 +2419,322 @@ pub struct MvReport {
     pub moved_stub: bool,
 }
 
+/// Best-effort path normalization for security boundary checks:
+/// resolves symlinks (such as macOS `/tmp` -> `/private/tmp`) and collapses `.`/`..`
+/// even when trailing leaf components do not exist yet.
+pub(crate) fn normalize_path_best_effort(p: &Path) -> PathBuf {
+    use std::path::Component;
+    if let Ok(can) = fs::canonicalize(p) {
+        return can;
+    }
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => stack.push(Component::ParentDir),
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut cleaned = PathBuf::new();
+    for comp in stack {
+        cleaned.push(comp.as_os_str());
+    }
+    if cleaned.as_os_str().is_empty() {
+        cleaned.push(".");
+    }
+    if let Ok(can) = fs::canonicalize(&cleaned) {
+        return can;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut base) = fs::canonicalize(parent) {
+                    for seg in tail.into_iter().rev() {
+                        base.push(seg);
+                    }
+                    return base;
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    cleaned
+}
+
+/// Check `fs::symlink_metadata(p)` and surface `PermissionDenied` (`EACCES`) explicitly
+/// instead of silently folding it into `false`/`None` ("not found").
+pub(crate) fn check_path_accessible(p: &Path, display_rel: &str) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(p) {
+        Ok(md) => Ok(Some(md)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(anyhow::Error::new(e).context(format!("cannot access {display_rel}")))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Returns true if any path component is `.git`, `.swapdrive`, or `.cold` (case-insensitive).
+pub(crate) fn path_has_protected_dir_component(p: &Path) -> bool {
+    p.components().any(|c| {
+        if let std::path::Component::Normal(seg) = c {
+            let s = seg.to_string_lossy();
+            s.eq_ignore_ascii_case(".git")
+                || s.eq_ignore_ascii_case(".swapdrive")
+                || s.eq_ignore_ascii_case(".cold")
+        } else {
+            false
+        }
+    })
+}
+
+fn leaf_is_unconditionally_protected(p: &Path, extra_stub_suffix: Option<&str>) -> bool {
+    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("swapdrive.toml")
+        || name.eq_ignore_ascii_case("cold.toml")
+        || name.eq_ignore_ascii_case("stop")
+        || strip_suffix_ci(name, crate::config::DEFAULT_STUB_SUFFIX).is_some()
+    {
+        return true;
+    }
+    if let Some(sfx) = extra_stub_suffix {
+        if strip_suffix_ci(name, sfx).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether an arbitrary output path targets a protected SwapDrive filename, stub,
+/// symlink, or `.git`/`.swapdrive`/`.cold` directory even without a loaded drive config.
+pub(crate) fn is_unconditionally_protected_output_path(
+    target: &Path,
+    extra_stub_suffix: Option<&str>,
+) -> bool {
+    if let Ok(md) = fs::symlink_metadata(target) {
+        if md.file_type().is_symlink() {
+            return true;
+        }
+    }
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(target)
+    };
+    let norm_target = normalize_path_best_effort(&abs_target);
+    path_has_protected_dir_component(&norm_target)
+        || path_has_protected_dir_component(target)
+        || leaf_is_unconditionally_protected(target, extra_stub_suffix)
+        || leaf_is_unconditionally_protected(&norm_target, extra_stub_suffix)
+}
+
+/// Case-insensitive path prefix check (`candidate == base` or `candidate` is inside `base`)
+/// after resolving symlinks (e.g. `/tmp` -> `/private/tmp`) and `.`/`..` segments,
+/// so macOS APFS / Windows NTFS case folding and path aliases can never bypass control-plane protections.
+pub(crate) fn path_eq_or_within_ci(candidate: &Path, base: &Path) -> bool {
+    let norm_c = normalize_path_best_effort(candidate);
+    let norm_b = normalize_path_best_effort(base);
+    let c_comps: Vec<String> = norm_c
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let b_comps: Vec<String> = norm_b
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if b_comps.is_empty() || c_comps.len() < b_comps.len() {
+        return false;
+    }
+    c_comps[..b_comps.len()] == b_comps[..]
+}
+
+/// Returns true if an offloaded stub (`<target>.offloaded` or `<target><stub_suffix>`,
+/// checked case-insensitively) already exists alongside `target`, meaning writing a report or
+/// artifact to `target` would collide with `swapdrive pull`'s restore slot.
+pub(crate) fn companion_stub_exists(target: &Path, extra_stub_suffix: Option<&str>) -> bool {
+    let mut suffixes: Vec<&str> = vec![".offloaded"];
+    if let Some(sfx) = extra_stub_suffix {
+        if !sfx.is_empty() && !sfx.eq_ignore_ascii_case(".offloaded") {
+            suffixes.push(sfx);
+        }
+    }
+    for sfx in &suffixes {
+        let cand = stub_path_for(target, sfx);
+        if fs::symlink_metadata(&cand).is_ok() {
+            return true;
+        }
+    }
+    if let (Some(parent), Some(fname)) = (target.parent(), target.file_name().and_then(|s| s.to_str())) {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                if let Some(ename) = ent.file_name().to_str() {
+                    for sfx in &suffixes {
+                        if let Some(base) = strip_suffix_ci(ename, sfx) {
+                            if base.eq_ignore_ascii_case(fname) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Guard user-specified CLI output paths (`--html`, `-o/--output`, `--receipt`, `--out`) against
+/// overwriting existing files without `--force`, colliding with an existing `.offloaded` stub's
+/// restore slot, targeting a directory, or traversing a symlink.
+pub(crate) fn check_output_file_writable(
+    out_path: &Path,
+    force: bool,
+    label: &str,
+    extra_stub_suffix: Option<&str>,
+) -> Result<()> {
+    if crate::apfs::has_windows_drive_prefix(&out_path.to_string_lossy()) {
+        return Err(SwapError::refused(format!(
+            "refusing {label}: output path {} uses a drive-letter prefix",
+            out_path.display()
+        )));
+    }
+    if let Ok(md) = fs::symlink_metadata(out_path) {
+        if md.file_type().is_symlink() {
+            return Err(SwapError::refused(format!(
+                "refusing {label} on symlinked path: {}",
+                out_path.display()
+            )));
+        }
+        if md.is_dir() {
+            return Err(SwapError::refused(format!(
+                "refusing {label}: {} is a directory",
+                out_path.display()
+            )));
+        }
+        if !force {
+            return Err(SwapError::refused(format!(
+                "refusing {label}: {} already exists; pass --force to overwrite",
+                out_path.display()
+            )));
+        }
+    }
+    if companion_stub_exists(out_path, extra_stub_suffix) {
+        return Err(SwapError::refused(format!(
+            "refusing {label}: an offloaded stub exists for {} (writing here would collide with `swapdrive pull`)",
+            out_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Check whether an arbitrary CLI output path (`-o`, `--dest`, `--receipt`, `--html`, `--out`)
+/// would write into or overwrite a protected SwapDrive control/metadata file, `.offloaded` stub,
+/// symlink, or `.git`/`.swapdrive`/`.cold` directory (including via APFS case-folding, `..`,
+/// or `/tmp` -> `/private/tmp` symlinks).
+pub(crate) fn is_protected_output_path(root: &Path, cfg: &SwapConfig, target: &Path) -> bool {
+    if is_unconditionally_protected_output_path(target, Some(&cfg.drive.stub_suffix)) {
+        return true;
+    }
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| root.to_path_buf())
+            .join(target)
+    };
+    let norm_target = normalize_path_best_effort(&abs_target);
+    let norm_root = normalize_path_best_effort(root);
+
+    if let Some(ref cp) = cfg.loaded_config_path {
+        if path_eq_or_within_ci(&norm_target, cp) {
+            return true;
+        }
+    }
+    for ex in cfg.hardcoded_exclude_abs(root) {
+        if path_eq_or_within_ci(&norm_target, &ex) {
+            return true;
+        }
+    }
+    if path_eq_or_within_ci(&norm_target, &norm_root) {
+        let r_comps: Vec<_> = norm_root.components().collect();
+        let t_comps: Vec<_> = norm_target.components().collect();
+        if t_comps.len() > r_comps.len() {
+            let mut rel = PathBuf::new();
+            for c in &t_comps[r_comps.len()..] {
+                rel.push(c.as_os_str());
+            }
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_protected_control_path(root, cfg, &rel_str) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_rel_for_protection(rel: &str) -> String {
+    crate::apfs::strip_leading_dot_slashes(rel)
+        .replace('\\', "/")
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn is_protected_control_rel(rel: &str) -> bool {
+    let low = normalize_rel_for_protection(rel).to_ascii_lowercase();
+    low == "swapdrive.toml"
+        || low == "cold.toml"
+        || low == ".swapdrive"
+        || low.starts_with(".swapdrive/")
+        || low == ".cold"
+        || low.starts_with(".cold/")
+        || low.split('/').any(|s| s == ".git")
+}
+
+pub(crate) fn is_protected_control_path(root: &Path, cfg: &SwapConfig, rel: &str) -> bool {
+    let norm = normalize_rel_for_protection(rel);
+    if is_protected_control_rel(&norm) {
+        return true;
+    }
+    let rel_low = norm.to_ascii_lowercase();
+    let non_root = !rel_low.is_empty() && rel_low != ".";
+    if let Some(active_cfg) = cfg.active_config_rel(root) {
+        let active_low = active_cfg.to_ascii_lowercase();
+        if active_low == rel_low || (non_root && active_low.starts_with(&format!("{rel_low}/"))) {
+            return true;
+        }
+    }
+    let abs = root.join(&norm);
+    cfg.hardcoded_exclude_abs(root).iter().any(|p| {
+        path_eq_or_within_ci(&abs, p) || (non_root && path_eq_or_within_ci(p, &abs))
+    })
+}
+
 pub fn run_mv(root: &Path, cfg: &SwapConfig, raw_src: &str, raw_dst: &str) -> Result<MvReport> {
     if cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing mv"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing mv",
+            cfg.stop_file_display()
+        )));
     }
     let _lock = acquire_write_lease(root, cfg, "mv", raw_src)?;
 
@@ -1982,15 +2757,34 @@ pub fn run_mv(root: &Path, cfg: &SwapConfig, raw_src: &str, raw_dst: &str) -> Re
     if src_rel == dst_rel {
         return Err(SwapError::refused("source and destination are identical"));
     }
+    if is_protected_control_path(root, cfg, &src_rel) {
+        return Err(SwapError::refused(format!(
+            "refusing mv on protected control/metadata path: {src_rel}"
+        )));
+    }
+    if is_protected_control_path(root, cfg, &dst_rel) {
+        return Err(SwapError::refused(format!(
+            "refusing mv into protected control/metadata path: {dst_rel}"
+        )));
+    }
 
     let src_stub = stub_path_for(&src_abs, suffix);
     let dst_stub = stub_path_for(&dst_abs, suffix);
-    let has_file = src_abs.is_file();
-    let has_stub = src_stub.is_file();
+    let src_md = check_path_accessible(&src_abs, &src_rel)?;
+    let src_stub_md = check_path_accessible(&src_stub, &src_rel)?;
+    let dst_md = check_path_accessible(&dst_abs, &dst_rel)?;
+    let dst_stub_md = check_path_accessible(&dst_stub, &dst_rel)?;
+    let has_file = src_md.as_ref().is_some_and(|m| m.is_file());
+    let has_stub = src_stub_md.as_ref().is_some_and(|m| m.is_file());
     if !has_file && !has_stub {
+        if src_md.as_ref().is_some_and(|m| m.is_dir()) {
+            return Err(SwapError::invalid_arg(format!(
+                "{src_rel}: is a directory (`swapdrive mv` moves files and stubs, not directories)"
+            )));
+        }
         return Err(SwapError::missing(format!("no file or stub at {src_rel}")));
     }
-    if dst_abs.exists() || dst_stub.exists() {
+    if dst_md.is_some() || dst_stub_md.is_some() {
         return Err(SwapError::refused(format!(
             "destination already exists: {dst_rel}"
         )));
@@ -1999,6 +2793,7 @@ pub fn run_mv(root: &Path, cfg: &SwapConfig, raw_src: &str, raw_dst: &str) -> Re
         fs::create_dir_all(parent)?;
     }
 
+    let mut src_rel = src_rel;
     if has_stub {
         let Some(_stub_lock) = FileLock::try_lock_existing_exclusive(&src_stub)? else {
             return Err(SwapError::refused(format!(
@@ -2007,6 +2802,20 @@ pub fn run_mv(root: &Path, cfg: &SwapConfig, raw_src: &str, raw_dst: &str) -> Re
         };
         let mut s = OffloadStub::read(&src_stub)
             .ok_or_else(|| SwapError::refused(format!("unreadable stub at {src_rel}{suffix}")))?;
+        if let Err(why) = crate::engine::validate_stub_restore_target(
+            root,
+            Some(cfg),
+            suffix,
+            &src_stub,
+            &s.path,
+            Some(&s.key),
+            None,
+        ) {
+            return Err(SwapError::refused(why));
+        }
+        // Normalize canonical on-disk path (e.g. APFS `DATA.BIN.OFFLOADED` -> `data.bin`)
+        // so `MvReport.from` and `StateDb::rename_tracked_path` match the real tracked entry.
+        src_rel = s.path.clone();
         s.path = dst_rel.clone();
         let tmp = write_unique_stub_tmp(&dst_stub, &s)?;
         if let Err(e) = fs::rename(&tmp, &dst_stub) {
@@ -2068,7 +2877,10 @@ pub fn run_rm(
     execute: bool,
 ) -> Result<RmReport> {
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing rm"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing rm",
+            cfg.stop_file_display()
+        )));
     }
     let _lock = if execute {
         Some(acquire_write_lease(root, cfg, "rm", &targets.join(","))?)
@@ -2089,14 +2901,37 @@ pub fn run_rm(
     };
 
     for raw in norm {
+        let explicit_stub = strip_suffix_ci(&raw, suffix).is_some();
         let base_rel = strip_suffix_rel(&raw, suffix);
         let (rel, abs) = safe_rel_path(root, &base_rel)
             .ok_or_else(|| SwapError::refused(format!("path escapes drive root: {raw}")))?;
+        if is_protected_control_path(root, cfg, &rel) {
+            return Err(SwapError::refused(format!(
+                "refusing rm on protected control/metadata path: {rel}"
+            )));
+        }
         let stub = stub_path_for(&abs, suffix);
-        let hf = abs.is_file();
-        let hs = stub.is_file();
+        let abs_md = if explicit_stub {
+            None
+        } else {
+            check_path_accessible(&abs, &rel)?
+        };
+        let stub_md = check_path_accessible(&stub, &rel)?;
+        let hf = !explicit_stub && abs_md.as_ref().is_some_and(|m| m.is_file());
+        let hs = stub_md.as_ref().is_some_and(|m| m.is_file());
         if !hf && !hs {
-            missing.push(rel);
+            if !explicit_stub && abs_md.as_ref().is_some_and(|m| m.is_dir()) {
+                return Err(SwapError::invalid_arg(format!(
+                    "{rel}: is a directory (`swapdrive rm` removes files and stubs, not directories)"
+                )));
+            }
+            if explicit_stub && stub_md.as_ref().is_some_and(|m| m.is_dir()) {
+                return Err(SwapError::invalid_arg(format!(
+                    "{raw}: is a directory (`swapdrive rm` removes files and stubs, not directories)"
+                )));
+            }
+            let miss_label = if explicit_stub { &raw } else { &rel };
+            missing.push(crate::error::redact_sensitive(miss_label));
             continue;
         }
         if execute {
@@ -2121,8 +2956,10 @@ pub fn run_rm(
             if let Some(p) = abs.parent() {
                 parents.insert(p.to_path_buf());
             }
-            if let Some(ref mut d) = db {
-                d.delete_tracked_path(&rel)?;
+            if !abs.is_file() {
+                if let Some(ref mut d) = db {
+                    d.delete_tracked_path(&rel)?;
+                }
             }
             let _ = append_journal(
                 &cfg.journal_file_path(root),
@@ -2169,7 +3006,8 @@ pub fn render_agent_docs(cfg: &SwapConfig) -> (String, String) {
     let cap = ByteSize::format_binary(cfg.budget.hot_cap_bytes.as_u64());
     let floor = ByteSize::format_binary(cfg.budget.min_host_free_bytes.as_u64());
     let mirror_line = if cfg.budget.mirror_paths.is_empty() {
-        "none configured (add `budget.mirror_paths` or `[[policy.rules]]` with `action = \"mirror\"` in `swapdrive.toml`)".to_string()
+        "none configured (add `budget.mirror_paths` or `[[policy.rules]]` in `swapdrive.toml`)"
+            .to_string()
     } else {
         cfg.budget
             .mirror_paths
@@ -2186,48 +3024,72 @@ pub fn render_agent_docs(cfg: &SwapConfig) -> (String, String) {
         .map(|p| format!("`{p}`"))
         .collect::<Vec<_>>()
         .join(", ");
-
+    let keep_wrapped = format!("- Kept local: {keep_preview}");
+    let mirror_wrapped = format!("- Mirror backup paths (never evicted): {mirror_line}");
+    let mirror_bullet = format!(
+        "- Mirror backup without eviction ({mirror_line}): `swapdrive sync --execute` (restore missing with `--restore-missing`)"
+    );
+    let snippet_hdr = format!("## SwapDrive Storage (`swapdrive` CLI, drive `{name}`)");
+    let snippet_intro = format!(
+        "Heavy archival files in this repo may be replaced with tiny `{suffix}` JSON stubs backed by `{bucket}`. Always check for `<path>{suffix}` before assuming a file is missing."
+    );
+    let stop_display = cfg.stop_file_display();
+    let stop_bullet = format!(
+        "- Kill switch: if `{stop_display}` (or `.cold/STOP`) exists, `swapdrive` refuses writes (exit `2`). Do not delete it."
+    );
     let snippet = format!(
-        "## SwapDrive Storage (`swapdrive` CLI, drive `{name}`)\n\
+        "{snippet_hdr}\n\
 \n\
-Heavy archival files in this repo may be replaced with tiny `{suffix}` JSON stubs backed by `{bucket}`.\n\
-Always check for `<path>{suffix}` before concluding a file is missing.\n\
+{snippet_intro}\n\
 \n\
 - Inspect usage: `swapdrive status --json`\n\
 - Preview restore size before pulling: `swapdrive pull <path> --dry-run --json`\n\
 - Restore stub(s) with SHA-256 check: `swapdrive pull <path>` (uses HTTP Range for single packed files and APFS/reflink clones for duplicates)\n\
 - Inspect files/stubs: `swapdrive ls [path] --json` and `swapdrive info <path> --json`\n\
 - Rename/remove stubs safely (never `mv`/`rm` `{suffix}` by hand): `swapdrive mv <src> <dst>`, `swapdrive rm <path> --execute`\n\
-- Mirror backup without eviction ({mirror_line}): `swapdrive sync --execute` (restore missing with `--restore-missing`)\n\
+{mirror_bullet}\n\
 - Full maintenance (reconcile + mirror sync + enforce {cap} cap + gc): `swapdrive auto --execute`\n\
 - Protect active paths temporarily: `swapdrive pin add <id> <path> --ttl-hours 72 --reason \"why\"`\n\
-- Kill switch: if `.swapdrive/STOP` (or `.cold/STOP`) exists, `swapdrive` refuses writes (exit `2`). Do not delete it.\n\
+{stop_bullet}\n\
 - Free-disk floor: `{floor}` (exit `4` if a pull would breach it).\n\
 - Never print secrets, API tokens, presigned URLs, or Cloudflare account IDs.\n"
     );
 
+    let skill_desc = format!(
+        "description: Manage {suffix} stubs, restores, and hot disk budgets for drive {name}."
+    );
+    let skill_intro = format!(
+        "Drive `{name}` stores offloaded objects in `{bucket}` with hot cap `{cap}` and host free-disk floor `{floor}`."
+    );
+    let skill_title = format!("# {name} SwapDrive Storage");
     let skill = format!(
         "---\n\
 name: {name}-swapdrive\n\
-description: Handle {suffix} stubs, restore archived files, run mirror backups, and maintain hot disk budgets for drive {name} via the swapdrive CLI.\n\
+{skill_desc}\n\
 ---\n\
 \n\
-# {name} SwapDrive Storage\n\
+{skill_title}\n\
 \n\
-Drive `{name}` stores offloaded objects in `{bucket}` with hot cap `{cap}` and host free-disk floor `{floor}`.\n\
+{skill_intro}\n\
 \n\
-- Kept local: {keep_preview}\n\
-- Mirror backup paths (never evicted): {mirror_line}\n\
+{keep_wrapped}\n\
+{mirror_wrapped}\n\
 \n\
 ## Rules\n\
 \n\
 1. Check `<path>{suffix}` whenever an expected file is absent locally.\n\
-2. Run `swapdrive pull <path> --dry-run --json` before pulling an unfamiliar folder to verify `unique_sha_bytes` and `within_floor`.\n\
-3. Pull targeted paths with `swapdrive pull <path>` (single packed files use HTTP `Range` requests; duplicates share blocks via CoW reflink).\n\
-4. Never manually edit, move, or delete `{suffix}` files. Use `swapdrive mv` or `swapdrive rm --execute`.\n\
-5. Run `swapdrive sync --execute` to back up mirrored folders without eviction. Run `swapdrive sync --restore-missing --execute` to recover deleted mirrored copies.\n\
-6. Run `swapdrive auto --execute` for one-shot reconcile, mirror sync, hot-cap enforcement, and local GC.\n\
-7. Exit codes: `0` ok, `1` transient/missing/remote error, `2` refused or `.swapdrive/STOP` active, `3` auth error, `4` free-disk floor exceeded.\n\
+2. Run `swapdrive pull <path> --dry-run --json` before pulling an unfamiliar folder to\n\
+   verify `unique_sha_bytes` and `within_floor`.\n\
+3. Pull targeted paths with `swapdrive pull <path>` (single packed files use HTTP `Range`\n\
+   requests; duplicates share blocks via CoW reflink).\n\
+4. Never manually edit, move, or delete `{suffix}` files. Use `swapdrive mv` or\n\
+   `swapdrive rm --execute`.\n\
+5. Run `swapdrive sync --execute` to back up mirrored folders without eviction. Run\n\
+   `swapdrive sync --restore-missing --execute` to recover deleted mirrored copies.\n\
+6. Run `swapdrive auto --execute` for one-shot reconcile, mirror sync, hot-cap\n\
+   enforcement, and local GC.\n\
+7. Exit codes: `0` ok, `1` transient/missing/remote error, `2` refused or\n\
+   `{stop_display}` active, `3` auth error, `4` free-disk floor exceeded.\n\
 8. Never log or paste presigned URLs (`swapdrive url`), credentials, or 32-hex account IDs.\n"
     );
     (snippet, skill)

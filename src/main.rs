@@ -11,10 +11,12 @@ mod error;
 mod gdrive;
 mod hash;
 mod insights;
+mod introspect;
 mod mount;
 mod onboard;
 mod ops;
 mod pack;
+mod paths;
 mod remote;
 mod s3mock;
 mod scan;
@@ -26,34 +28,36 @@ mod tuner;
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand};
-use config::{discover_config, SwapConfig, DriveRegistry, Preset};
+use config::{discover_config, DriveRegistry, Preset, SwapConfig};
 use size::ByteSize;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+const MAX_PIN_TTL_HOURS: f64 = 24.0 * 365.0;
 
 #[derive(Parser)]
 #[command(
     name = "swapdrive",
     version,
-    about = "Fast native Rust hot/cold object storage, folder mirror backup, and agent-first swap CLI for R2 / S3 / APFS"
+    about = "Hot/cold object storage, folder mirror backup, and agent-first swap CLI (R2, S3, B2, Google Drive, local)"
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Explicit path to a drive's swapdrive.toml (or legacy cold.toml)
-    #[arg(short = 'c', long = "config", global = true)]
+    #[arg(short = 'c', long = "config", global = true, help_heading = "Global Options")]
     config: Option<PathBuf>,
 
     /// Named drive from ~/.config/swapdrive/drives.toml
-    #[arg(short = 'd', long = "drive", global = true)]
+    #[arg(short = 'd', long = "drive", global = true, help_heading = "Global Options")]
     drive: Option<String>,
 
-    /// Override any config setting inline (repeatable), e.g. --set transfer.multipart_chunk_bytes=64MiB
-    #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
+    /// Override a validated config key inline (repeatable)
+    #[arg(long = "set", global = true, value_name = "KEY=VALUE", help_heading = "Global Options")]
     overrides: Vec<String>,
 
-    /// Emit machine-readable JSON output
-    #[arg(long = "json", global = true)]
+    /// Emit machine-readable JSON output (also enabled by SWAPDRIVE_OUTPUT=json)
+    #[arg(long = "json", global = true, help_heading = "Global Options")]
     json: bool,
 
     #[command(subcommand)]
@@ -62,110 +66,186 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Generate a tunable swapdrive.toml for a drive from a built-in preset
+    /// Search commands, config keys, and mental-model topics locally without credentials
+    #[command(after_help = "Examples:\n  swapdrive search backup\n  swapdrive search --capability read-only --tag inspect --json\n  swapdrive search \"hot cap\" --kind config --json\n\nSee also: swapdrive describe, swapdrive explain")]
+    Search {
+        /// Keywords or natural-language query (omit to list top matches for active filters)
+        query: Vec<String>,
+        /// Filter result kind: all, cmd, config, or topic
+        #[arg(long, default_value = "all")]
+        kind: String,
+        /// Filter commands by capability: read-only, mutating, or dry-run
+        #[arg(long, value_name = "CAP")]
+        capability: Option<String>,
+        /// Command group or config section (e.g. files, budget, backend, topic)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Maximum number of ranked results to return (1..=50)
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+    },
+    /// Emit exact flags, side-effect metadata, and config schema (local, zero auth)
+    #[command(after_help = "Examples:\n  swapdrive describe --json\n  swapdrive describe push --json\n  swapdrive describe config budget.hot_cap_bytes --json\n  swapdrive describe --globals --json\n\nSee also: swapdrive search, swapdrive explain")]
+    Describe {
+        /// Command path (`push`, `manifest export`), `config [section|key]`, or omit for compact index
+        target: Vec<String>,
+        /// Include global options (`-c`, `-d`, `--set`, `--json`)
+        #[arg(long)]
+        globals: bool,
+    },
+    /// Show curated mental-model cards or evaluate live policy for a file (`explain path <file>`)
+    #[command(after_help = "Examples:\n  swapdrive explain\n  swapdrive explain policies\n  swapdrive explain path renders/shot01.mp4 --json\n\nSee also: swapdrive search, swapdrive onboard, swapdrive info")]
+    Explain {
+        /// Topic name (`policies`, `workflows`, `dry-run`, `stubs`, `locks`, `stop`), or `path`
+        topic: Option<String>,
+        /// File path inside the drive when TOPIC is `path`
+        path: Option<String>,
+    },
+    /// Generate a tunable swapdrive.toml directly from a built-in preset
+    #[command(after_help = "Mutation mode: writes swapdrive.toml immediately (use --force to overwrite).\n\nExamples:\n  swapdrive init --preset media --bucket archive-bucket\n  swapdrive init --preset gdrive --register\n\nSee also: swapdrive onboard, swapdrive config presets, swapdrive explain setup")]
     Init {
+        /// Preset
         #[arg(long, value_enum, default_value_t = Preset::Media)]
         preset: Preset,
+        /// Drive name recorded in [drive].name (defaults to current directory name)
         #[arg(long)]
         name: Option<String>,
+        /// Remote bucket or folder name (defaults to swapdrive-<name>, or <name> for local)
         #[arg(long)]
         bucket: Option<String>,
-        /// Google Drive profile slug or email for `--preset gdrive` (auto-selected when 1 account is logged in)
+        /// Google Drive profile slug or email for `--preset gdrive` (auto-selected if 1 account)
         #[arg(long)]
         gdrive_profile: Option<String>,
+        /// Destination file path for the generated config
         #[arg(long, default_value = "swapdrive.toml")]
         output: PathBuf,
+        /// Overwrite an existing output file
         #[arg(long)]
         force: bool,
+        /// Also register the new drive in ~/.config/swapdrive/drives.toml
         #[arg(long)]
         register: bool,
     },
     /// Inspect or validate effective per-drive configuration (after --set overrides)
+    #[command(after_help = "Examples:\n  swapdrive config validate --json\n  swapdrive config show\n  swapdrive config tuning --json\n\nSee also: swapdrive describe config")]
     Config {
+        /// Config inspection subcommand
         #[command(subcommand)]
         action: ConfigAction,
     },
     /// Manage the global named drive registry (~/.config/swapdrive/drives.toml)
+    #[command(after_help = "Examples:\n  swapdrive drives list --json\n  swapdrive drives add studio ./swapdrive.toml\n\nSee also: swapdrive init --register, swapdrive onboard --apply")]
     Drives {
+        /// Drive registry subcommand
         #[command(subcommand)]
         action: DrivesAction,
     },
-    /// Show passive local APFS usage vs hot cap, stubs, pins, free disk floor, mount state (and optional --remote)
+    /// Show passive APFS usage vs hot cap, stubs, pins, free disk floor, and mount state
+    #[command(after_help = "Examples:\n  swapdrive status\n  swapdrive status --remote --json\n\nSee also: swapdrive plan, swapdrive ls, swapdrive insights")]
     Status {
+        /// Number of largest top-level folders to list
         #[arg(long, default_value_t = 12)]
         top: usize,
+        /// Also query live remote object count and bytes using read-only credentials
         #[arg(long)]
         remote: bool,
     },
     /// Dry-run budget eviction planner (largest/coldest verified files, atomic clone groups, keep reasons)
+    #[command(after_help = "Examples:\n  swapdrive plan --limit 20\n  swapdrive plan --json\n\nSee also: swapdrive enforce, swapdrive status")]
     Plan {
+        /// Maximum number of eviction candidates to return
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
     /// Hash, upload, verify (and optionally --evict to .offloaded stubs) files or folders
+    #[command(after_help = "Dry-run polarity: previews uploads/evictions by default; pass --execute to upload.\n\nExamples:\n  swapdrive push renders/ --evict\n  swapdrive push renders/ --evict --execute --json\n\nSee also: swapdrive sync, swapdrive pull, swapdrive explain push-vs-sync-vs-auto")]
     Push {
+        /// Files or folders inside the drive to hash and upload
         paths: Vec<String>,
         /// Actually upload (default is dry-run)
         #[arg(long)]
         execute: bool,
-        /// Also replace verified local files with .offloaded stubs via WAL transaction
+        /// Replace verified local files with .offloaded stubs via WAL
         #[arg(long)]
         evict: bool,
         /// Force bundling selected files into PAX tar archive(s)
         #[arg(long)]
         pack: bool,
-        /// Allow --evict on files matched by keep_local (never bypasses hardcoded control files, pins, SQLite, or open files)
+        /// Allow --evict on keep_local files (still protects pins/SQLite/open)
         #[arg(long)]
         force_keep_local: bool,
-        /// Skip files matched by keep_local / pins / open files before hashing and uploading
+        /// Skip keep_local, pinned, and open files before hashing/uploading
         #[arg(long)]
         skip_keep: bool,
-        /// Enforce atomic conditional-create (`If-None-Match: *`) on every uploaded object
+        /// Enforce conditional-create (`If-None-Match: *`) on uploads
         #[arg(long, alias = "immutable")]
         create_only: bool,
+        /// Read target paths from stdin (newline-delimited, or NUL-delimited with -0)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Use NUL byte delimiter when reading --from-stdin
+        #[arg(short = '0', long = "null", requires = "from_stdin")]
+        null_delim: bool,
     },
     /// Enforce budget.hot_cap_bytes down to low_water_bytes (dry-run unless --execute)
+    #[command(after_help = "Dry-run polarity: previews evictions by default; pass --execute to evict verified cold files.\n\nExamples:\n  swapdrive enforce\n  swapdrive enforce --execute --max-bytes 10GiB --json\n\nSee also: swapdrive plan, swapdrive auto")]
     Enforce {
+        /// Actually evict already-uploaded cold files (default is dry-run)
         #[arg(long)]
         execute: bool,
+        /// Cap total bytes evicted in this run (e.g. 5GiB)
         #[arg(long)]
         max_bytes: Option<String>,
     },
     /// Concurrently restore offloaded files from .offloaded stubs or a verified manifest and verify SHA-256
+    #[command(after_help = "Dry-run polarity: restores immediately by default; pass --dry-run to preview bytes and floor.\n\nExamples:\n  swapdrive pull renders/ --dry-run\n  swapdrive pull renders/shot01.mp4 --json\n  swapdrive pull --manifest manifest.json.zst --dest ./restore/\n\nSee also: swapdrive explain dry-run, swapdrive ls --stubs-only")]
     Pull {
         /// Target file/folder paths (optional when --manifest is passed)
         paths: Vec<String>,
+        /// Override concurrent download worker count
         #[arg(short = 'j', long)]
         concurrency: Option<usize>,
-        /// Preview stub/entry count, unique deduped bytes, IA retrieval count, and disk-floor check without downloading
+        /// Preview stub count, deduped bytes, IA retrieval, and disk floor without downloading
         #[arg(long)]
         dry_run: bool,
-        /// Restore directly from a verified local manifest file (or remote object key with --from-remote)
+        /// Restore from a verified local manifest file (or remote key with --from-remote)
         #[arg(long)]
         manifest: Option<String>,
         /// Fetch --manifest from the configured remote bucket using read-only auth.ro
-        #[arg(long)]
+        #[arg(long, requires = "manifest")]
         from_remote: bool,
         /// Pin expected canonical manifest_sha256 before trusting any entry
-        #[arg(long)]
+        #[arg(long, requires = "manifest")]
         manifest_sha256: Option<String>,
         /// Optional destination directory for manifest-based restores
-        #[arg(long)]
+        #[arg(long, requires = "manifest")]
         dest: Option<PathBuf>,
         /// Write a canonical SHA-256 verified restore receipt JSON file atomically
         #[arg(long)]
         receipt: Option<PathBuf>,
+        /// Overwrite an existing --receipt file
+        #[arg(long)]
+        force: bool,
         /// Fail closed if any selected object is tagged STANDARD_IA (equivalent to --max-ia-bytes 0)
         #[arg(long)]
         deny_ia: bool,
-        /// Hard byte ceiling on STANDARD_IA retrieval for this pull (overrides budget.max_ia_restore_bytes, e.g. 512MiB)
+        /// Hard byte ceiling on STANDARD_IA retrieval (overrides budget.max_ia_restore_bytes)
         #[arg(long)]
         max_ia_bytes: Option<String>,
+        /// Read target paths from stdin (newline-delimited, or NUL-delimited with -0)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Use NUL byte delimiter when reading --from-stdin
+        #[arg(short = '0', long = "null", requires = "from_stdin")]
+        null_delim: bool,
     },
-    /// Backup mirrored folders to remote without evicting local files (alias: mirror)
-    #[command(visible_alias = "mirror")]
+    /// Backup mirrored folders to remote without evicting local files
+    #[command(
+        visible_alias = "mirror",
+        after_help = "Dry-run polarity: previews mirror uploads by default; pass --execute to upload.\n\nExamples:\n  swapdrive sync\n  swapdrive sync assets/ --execute --json\n  swapdrive sync --restore-missing --execute\n\nSee also: swapdrive push, swapdrive explain push-vs-sync-vs-auto"
+    )]
     Sync {
-        /// Optional folders/files to mirror (default: budget.mirror_paths and mirror policy rules)
+        /// Optional folders/files to mirror (default: mirror_paths & mirror rules)
         paths: Vec<String>,
         /// Actually upload/restore (default is dry-run)
         #[arg(long)]
@@ -173,74 +253,136 @@ enum Cmd {
         /// Restore previously mirrored files that are missing locally
         #[arg(long)]
         restore_missing: bool,
+        /// Override concurrent transfer worker count
         #[arg(short = 'j', long)]
         concurrency: Option<usize>,
-        /// Enforce atomic conditional-create (`If-None-Match: *`) on uploaded objects
+        /// Enforce conditional-create (`If-None-Match: *`) on uploads
         #[arg(long, alias = "immutable")]
         create_only: bool,
+        /// Read target paths from stdin (newline-delimited, or NUL-delimited with -0)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Use NUL byte delimiter when reading --from-stdin
+        #[arg(short = '0', long = "null", requires = "from_stdin")]
+        null_delim: bool,
     },
-    /// One-shot idempotent maintenance: reconcile WAL, sync mirror folders, optional --push-cold, enforce hot cap, and run local GC
+    /// One-shot maintenance: reconcile WAL, sync mirrors, optional --push-cold, enforce cap, and GC
+    #[command(after_help = "Dry-run polarity: plans all maintenance steps by default; pass --execute to apply.\n\nExamples:\n  swapdrive auto\n  swapdrive auto --execute --push-cold --json\n\nSee also: swapdrive schedule install, swapdrive explain push-vs-sync-vs-auto")]
     Auto {
         /// Apply changes (default is dry-run)
         #[arg(long)]
         execute: bool,
-        /// Hash, upload, verify, and WAL-evict cold eligible files when above hot_cap_bytes (or enable budget.auto_push_cold = true)
+        /// Upload, verify, and WAL-evict cold files over hot_cap_bytes
         #[arg(long)]
         push_cold: bool,
+        /// Cap total bytes evicted during enforce/push-cold (e.g. 10GiB)
         #[arg(long)]
         max_bytes: Option<String>,
-        /// Age threshold in seconds for stale staging/fetch-work cleanup (default 3600)
-        #[arg(long, default_value_t = 3600)]
+        /// Age threshold in seconds for stale temp cleanup
+        #[arg(long, value_name = "SECS", default_value_t = 3600)]
         stale_secs: u64,
     },
-    /// Local housekeeping: expire TTL pins, remove stale temp staging/fetch dirs, prune orphan hash rows, checkpoint WAL
+    /// Local housekeeping: expire TTL pins, clean stale temp dirs, prune orphans, checkpoint WAL
+    #[command(after_help = "Dry-run polarity: previews cleanup counts by default; pass --execute to reclaim space.\n\nExamples:\n  swapdrive gc\n  swapdrive gc --execute --json")]
     Gc {
         /// Apply cleanup (default is dry-run)
         #[arg(long)]
         execute: bool,
-        /// Age threshold in seconds for stale temp artifacts (default 3600)
+        /// Age threshold in seconds for stale temp artifacts
         #[arg(long, default_value_t = 3600)]
         stale_secs: u64,
     },
-    /// List tracked hot, mirrored, and .offloaded files with policy and Range status
+    /// List tracked hot, mirrored, and .offloaded files with policy, filtering, sorting, and piping
+    #[command(after_help = "Examples:\n  swapdrive ls\n  swapdrive ls --state hot --policy offload --sort size --limit 10 --paths-only\n  swapdrive ls renders/ --stubs-only --glob '*.mp4' --paths-only | swapdrive pull --from-stdin\n\nSee also: swapdrive info, swapdrive explain path")]
     Ls {
+        /// Optional relative path prefixes to filter listing
         paths: Vec<String>,
+        /// Show only .offloaded stub entries
         #[arg(long)]
         stubs_only: bool,
+        /// Filter by entry state: hot, mirrored, offloaded, both, or corrupt_stub
+        #[arg(long)]
+        state: Option<String>,
+        /// Filter by resolved policy: keep, mirror, or offload
+        #[arg(long)]
+        policy: Option<String>,
+        /// Filter entries by glob pattern (repeatable, e.g. --glob '*.mp4')
+        #[arg(long = "glob", value_name = "PATTERN")]
+        globs: Vec<String>,
+        /// Minimum logical file size (e.g. 512KiB, 10MiB)
+        #[arg(long)]
+        min_size: Option<String>,
+        /// Maximum logical file size (e.g. 1GiB)
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Sort order applied before --limit: path, size, or private
+        #[arg(long, value_enum, default_value_t = ops::LsSort::Path)]
+        sort: ops::LsSort,
+        /// Sort descending (default true for size/private, false for path)
+        #[arg(long)]
+        desc: bool,
+        /// Print only drive-relative paths (one per line, or NUL-delimited with -0)
+        #[arg(long)]
+        paths_only: bool,
+        /// Delimit --paths-only output with NUL bytes for whitespace-safe piping
+        #[arg(short = '0', long = "null", requires = "paths_only")]
+        null_delim: bool,
+        /// Maximum number of entries to return (0 = unlimited)
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
     /// Inspect one file or .offloaded stub (state, policy, sha256, remote key, pack Range offset)
+    #[command(after_help = "Examples:\n  swapdrive info renders/shot01.mp4\n  swapdrive info renders/shot01.mp4.offloaded --json\n\nSee also: swapdrive explain path, swapdrive ls")]
     Info {
+        /// Relative file path or .offloaded stub path inside the drive
         path: String,
     },
     /// Safely move/rename a .offloaded stub (atomically updating stub.path) or tracked hot file
+    #[command(after_help = "Mutation mode: executes immediately (updates stub.path atomically).\n\nExamples:\n  swapdrive mv renders/old.mp4 renders/final.mp4\n  swapdrive mv renders/old.mp4.offloaded renders/final.mp4.offloaded --json")]
     Mv {
+        /// Source relative path inside the drive
         src: String,
+        /// Destination relative path inside the drive
         dst: String,
     },
-    /// Safely remove local file(s) and/or .offloaded stub(s) without deleting remote R2 objects
+    /// Safely remove local file(s) and/or .offloaded stub(s) without deleting remote objects
+    #[command(after_help = "Dry-run polarity: previews local removals by default; pass --execute to remove.\nRemote objects are never deleted.\n\nExamples:\n  swapdrive rm renders/old.mp4\n  swapdrive rm renders/old.mp4 --execute")]
     Rm {
-        #[arg(required = true)]
+        /// Local file or .offloaded stub path(s) to remove
+        #[arg(required_unless_present = "from_stdin")]
         paths: Vec<String>,
         /// Actually remove (default is dry-run)
         #[arg(long)]
         execute: bool,
+        /// Read target paths from stdin (newline-delimited, or NUL-delimited with -0)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Use NUL byte delimiter when reading --from-stdin
+        #[arg(short = '0', long = "null", requires = "from_stdin")]
+        null_delim: bool,
     },
-    /// Analyze a repository and recommend keep/mirror/offload folders, hot cap, and human questions (or --write swapdrive.toml)
+    /// Analyze a repo and recommend folder roles, hot cap, and questions (read-only by default)
+    #[command(after_help = "Dry-run polarity: read-only by default; pass --write for swapdrive.toml\nor --apply for one-shot setup (config + register + agent setup + doctor).\n\nExamples:\n  swapdrive onboard\n  swapdrive onboard --preset gdrive --apply --json\n\nSee also: swapdrive init, swapdrive agent setup, swapdrive doctor")]
     Onboard {
-        /// Target repository directory (default: current working directory)
+        /// Target repository directory
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Override generated drive name (defaults to folder name)
         #[arg(long)]
         name: Option<String>,
+        /// Remote bucket or folder name to write into swapdrive.toml
         #[arg(long)]
         bucket: Option<String>,
+        /// Preset override
         #[arg(long, value_enum)]
         preset: Option<Preset>,
         /// Write recommended swapdrive.toml
         #[arg(long)]
         write: bool,
+        /// One-shot setup: write config, register drive, wire agent harnesses, and run doctor
+        #[arg(long)]
+        apply: bool,
+        /// Overwrite existing swapdrive.toml when --write or --apply is passed
         #[arg(long)]
         force: bool,
         /// Also register the drive in ~/.config/swapdrive/drives.toml
@@ -252,134 +394,167 @@ enum Cmd {
         /// Override suggested hot_cap_bytes (e.g. 16GiB)
         #[arg(long)]
         hot_cap: Option<String>,
-        /// Google Drive profile slug or email when using `--preset gdrive` (auto-selected when 1 account is logged in)
+        /// Google Drive profile slug or email for `--preset gdrive` (auto-selected if 1 account)
         #[arg(long)]
         gdrive_profile: Option<String>,
     },
-    /// 10-point readiness check: config, registry, .gitignore, harness docs, auth, disk floor, WAL, stubs, schedule
+    /// Readiness audit: config, registry, .gitignore, harnesses, auth, disk floor, WAL, stubs, schedule
+    #[command(after_help = "Examples:\n  swapdrive doctor\n  swapdrive doctor --remote --json\n\nSee also: swapdrive onboard, swapdrive auth status")]
     Doctor {
-        /// Also verify stubs against remote R2/S3 bucket
+        /// Also verify stubs against the configured remote backend
         #[arg(long)]
         remote: bool,
     },
-    /// Configure AI agent harnesses (AGENTS.md, CLAUDE.md, Cursor, skills, .gitignore) and emit onboarding prompts
+    /// Configure AI agent harnesses (AGENTS.md, CLAUDE.md, Cursor, skills, .gitignore) and prompts
     Agent {
+        /// Agent harness subcommand
         #[command(subcommand)]
         action: AgentAction,
     },
     /// Verify .offloaded stubs (schema, optional --remote / --deep readback) and MP4 --check-faststart
     Verify {
+        /// Optional relative path prefixes to verify (default: entire drive)
         paths: Vec<String>,
+        /// Check remote object existence and size via read-only credentials
         #[arg(long)]
         remote: bool,
+        /// Download and verify full remote SHA-256 (implies --remote)
         #[arg(long)]
         deep: bool,
+        /// Inspect MP4 files for faststart (moov atom before mdat)
         #[arg(long)]
         check_faststart: bool,
-        /// Ignore stubs matching this glob (repeatable; merges with scan.ignore_stub_globs)
+        /// Ignore matching stubs (repeatable; merges with config globs)
         #[arg(long = "ignore-stub-glob", value_name = "GLOB")]
         ignore_stub_globs: Vec<String>,
-        /// Warn on relocated/copied stubs (stub.path != rel_path) without failing exit code
+        /// Warn on relocated stubs (stub.path != rel_path) without failing
         #[arg(long)]
         warn_relocated: bool,
+        /// Read target paths from stdin (newline-delimited, or NUL-delimited with -0)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Use NUL byte delimiter when reading --from-stdin
+        #[arg(short = '0', long = "null", requires = "from_stdin")]
+        null_delim: bool,
     },
-    /// Manage TTL hot pins so active episodes/datasets stay local
+    /// Manage TTL hot pins so active working sets stay local
     Pin {
+        /// Pin management subcommand
         #[command(subcommand)]
         action: PinAction,
     },
-    /// Replay any unfinished offload-prepare WAL transactions after a crash
+    /// Replay unfinished WAL offload and upload-intent transactions after a crash
+    #[command(after_help = "Dry-run polarity: previews pending journal recovery by default; pass --execute to replay.\n\nExamples:\n  swapdrive reconcile\n  swapdrive reconcile --execute --json")]
     Reconcile {
+        /// Actually replay unfinished WAL transactions (default is dry-run)
         #[arg(long)]
         execute: bool,
     },
-    /// STOP-aware rootless macOS read-only R2 NFS mount (zero macFUSE / zero sudo)
+    /// STOP-aware rootless macOS read-only S3/R2 NFS mount (zero macFUSE / zero sudo)
     Mount {
+        /// Mount lifecycle subcommand
         #[command(subcommand)]
         action: MountAction,
     },
-    /// Passive local benchmarks or zero-dependency head-to-head S3 comparison (`swapdrive bench compare`)
+    /// Passive local benchmarks, built-in S3 `bench compare`, or live network `bench tune`
     Bench {
+        /// Optional benchmark subcommand (`compare` or `tune`)
         #[command(subcommand)]
         action: Option<BenchAction>,
+        /// Suite
         #[arg(long, value_enum, default_value_t = bench::BenchSuite::All)]
         suite: bench::BenchSuite,
+        /// Payload size for hash and local-io benchmarks (e.g. 64MiB)
         #[arg(long, default_value = "64MiB")]
         size: String,
+        /// File count for local-io benchmark
         #[arg(long, default_value_t = 16)]
         files: usize,
+        /// Also time Python baseline scan if python3 is available
         #[arg(long)]
         compare_python: bool,
     },
-    /// Check or store macOS Keychain credentials (never prints secret values)
+    /// Check or configure storage credentials (env, macOS Keychain, rclone, Google Drive OAuth)
     Auth {
+        /// Credential management subcommand
         #[command(subcommand)]
         action: AuthAction,
     },
     /// Manage background auto maintenance schedule (macOS launchd / Linux systemd --user)
     Schedule {
+        /// Background schedule subcommand
         #[command(subcommand)]
         action: ScheduleAction,
     },
     /// Export, view, verify, or diff zero-LIST canonical JSON manifests
     Manifest {
+        /// Manifest subcommand
         #[command(subcommand)]
         action: ManifestAction,
     },
     /// 1-RTT single-object immutable archive publishing and consistent live SQLite snapshots
     Archive {
+        /// Archive subcommand
         #[command(subcommand)]
         action: ArchiveAction,
     },
     /// Inspect remote bucket contents read-only without mutating remote objects
     Remote {
+        /// Remote inspection subcommand
         #[command(subcommand)]
         action: RemoteAction,
     },
     /// Inspect, compact (split-layer Merkle v2), offload (<4 KiB stub), or hydrate the local SQLite catalog
     Catalog {
+        /// Catalog lifecycle subcommand
         #[command(subcommand)]
         action: CatalogAction,
     },
-    /// Local-only coarse workload insights (12 categories, 140+ extensions, size/age splits, traffic, 4-provider costs, optional --all and --html)
+    /// Local-only workload insights (12 categories, 4-provider costs, optional --all and --html)
     Insights {
-        /// Compute 100% locally with zero network calls (always local; accepted for compatibility)
+        /// Local-only with zero network calls (kept for compatibility)
         #[arg(long, default_value_t = true)]
         local: bool,
-        /// Aggregate all registered drives in ~/.config/swapdrive/drives.toml (overall + per-project)
+        /// Aggregate all registered drives in drives.toml (overall + per-drive)
         #[arg(long)]
         all: bool,
-        /// Write a self-contained SwapDrive-branded HTML dashboard (defaults to swapdrive-insights.html)
+        /// Write a self-contained HTML dashboard (defaults to swapdrive-insights.html)
         #[arg(long, num_args = 0..=1, default_missing_value = "swapdrive-insights.html")]
         html: Option<PathBuf>,
+        /// Overwrite an existing --html report file
+        #[arg(long)]
+        force: bool,
     },
     /// Manage anonymous opt-out telemetry (disable, enable, status, preview exact payload, reset-id)
     Telemetry {
+        /// Telemetry management subcommand
         #[command(subcommand)]
         action: TelemetryAction,
     },
     /// Send voluntary product feedback with optional model and agent harness tags (zero paths/secrets)
+    #[command(after_help = "Dry-run polarity: prints exact zero-PII preview by default; pass --send to POST.\n\nExamples:\n  swapdrive feedback \"great workflow\" --category idea\n  swapdrive feedback \"bug note\" --category bug --send")]
     Feedback {
         /// Feedback message (bug, idea, perf note, or workflow friction)
         message: String,
-        /// Optional model name (e.g. claude-sonnet-4, gpt-4.1, gemini-2.5-pro)
+        /// Optional model tag (e.g. claude-sonnet, gpt-4o, gemini-pro)
         #[arg(long)]
         model: Option<String>,
-        /// Optional agent harness/ADE (auto-detected if omitted, e.g. t3-code, claude-code, codex)
-        #[arg(long)]
+        /// Harness tag (auto-detected if omitted, e.g. claude-code, codex)
+        #[arg(long, value_name = "NAME")]
         harness: Option<String>,
-        /// Feedback category: idea, bug, perf, ux
-        #[arg(long, default_value = "idea")]
-        category: String,
-        /// Actually POST feedback to the endpoint (without --send, prints the exact zero-PII preview)
+        /// Category: bug|feature|idea|perf|ux|format|other
+        #[arg(long, value_enum, value_name = "CAT", hide_possible_values = true, default_value_t = FeedbackCategory::Idea)]
+        category: FeedbackCategory,
+        /// POST feedback to endpoint (default prints zero-PII preview)
         #[arg(long)]
         send: bool,
     },
-    /// Generate a short-lived read-only SigV4 presigned GET URL (for browser Range scrubbing)
+    /// Generate a short-lived read-only presigned URL or Google Drive link (for browser Range scrubbing)
+    #[command(after_help = "Examples:\n  swapdrive url renders/shot01.mp4 --ttl 900 --json\n\nSee also: swapdrive info, swapdrive pull")]
     Url {
         /// Object key, local relative path, or .offloaded stub path
         target: String,
-        /// Expiry duration in seconds (default 900 = 15m, max 604800 = 7d)
+        /// Expiry duration in seconds (max 604800 = 7d)
         #[arg(long, default_value_t = 900)]
         ttl: u64,
     },
@@ -389,30 +564,38 @@ enum Cmd {
 enum BenchAction {
     /// Run zero-dependency head-to-head S3 loopback benchmark using built-in Rust S3 server
     Compare {
+        /// Number of benchmark rounds per tool
         #[arg(long, default_value_t = 3)]
         rounds: usize,
+        /// Number of small files in the small-object workload
         #[arg(long, default_value_t = 500)]
         small_count: usize,
+        /// Size in KiB of each small file
         #[arg(long, default_value_t = 32)]
         small_kib: usize,
+        /// Size in MiB of the large multipart file
         #[arg(long, default_value_t = 64)]
         big_mib: usize,
-        /// Comma-separated tools or "auto" (swapdrive,swapdrive-mirror + any installed rclone,s5cmd,restic,rustic)
-        #[arg(long, default_value = "auto")]
+        /// Tools or "auto" (rclone,s5cmd,restic,rustic)
+        #[arg(long, value_name = "LIST", default_value = "auto")]
         tools: String,
         /// Optional extra directory containing competitor binaries
         #[arg(long)]
         bins_dir: Option<PathBuf>,
-        /// Optional path to write a self-contained dark-theme interactive HTML chart
+        /// Write a self-contained interactive HTML chart to this path
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Overwrite an existing --html report file
+        #[arg(long)]
+        force: bool,
     },
-    /// Probe real upload/download transport, chunk sizes, and concurrency against this drive's remote bucket
+    /// Probe real upload/download transport, chunk sizes, and concurrency on this drive's bucket
+    #[command(after_help = "Dry-run polarity: runs auto-cleaned probes; pass --apply or --write-config to save settings.\n\nExamples:\n  swapdrive bench tune --size 16MiB --json\n  swapdrive bench tune --apply --json")]
     Tune {
-        /// Temporary probe payload size (default 32MiB; cleaned up automatically after probing)
+        /// Temporary probe payload size (auto-cleaned after probing)
         #[arg(long, default_value = "32MiB")]
         size: String,
-        /// Save winning transport and concurrency settings per (provider, local network) to ~/.config/swapdrive/net-tune.json
+        /// Save winning profile to ~/.config/swapdrive/net-tune.json
         #[arg(long)]
         apply: bool,
         /// Also write the winning [transfer] settings directly into swapdrive.toml
@@ -423,19 +606,25 @@ enum BenchAction {
 
 #[derive(Subcommand)]
 enum AgentAction {
-    /// Wire AGENTS.md, CLAUDE.md, Cursor rules, SKILL.md, Copilot instructions, and .gitignore (alias: init)
-    #[command(visible_alias = "init")]
+    /// Wire AGENTS.md, CLAUDE.md, Cursor, SKILL.md, Copilot, and .gitignore
+    #[command(
+        visible_alias = "init",
+        after_help = "Dry-run polarity: previews harness snippets by default; pass --write to update files.\n\nExamples:\n  swapdrive agent setup\n  swapdrive agent setup --write --json"
+    )]
     Setup {
-        /// Harnesses to target (comma-separated: auto,agents,claude,cursor,copilot,skill,gitignore)
-        #[arg(long, default_value = "auto")]
+        /// auto,agents,claude,cursor,copilot,skill,gitignore
+        #[arg(long, value_name = "LIST", default_value = "auto")]
         harnesses: String,
+        /// Actually write harness files (default is dry-run preview)
         #[arg(long)]
         write: bool,
+        /// Overwrite unmanaged harness files without marker blocks
         #[arg(long)]
         force: bool,
     },
-    /// Print a copy-pasteable prompt to send to another AI agent thread to onboard or migrate a repo
+    /// Print a copy-pasteable onboarding or migration prompt for another AI agent thread
     Prompt {
+        /// Prompt template mode
         #[arg(long, value_enum, default_value_t = onboard::PromptMode::Onboard)]
         mode: onboard::PromptMode,
     },
@@ -443,8 +632,11 @@ enum AgentAction {
 
 #[derive(Subcommand)]
 enum ConfigAction {
+    /// Show resolved effective configuration after defaults and --set overrides
     Show,
+    /// Validate swapdrive.toml syntax, policy rules, and effective settings
     Validate,
+    /// List all built-in configuration presets (media, research, clips, archive, local, gdrive)
     Presets,
     /// Show resolved system-aware concurrency, chunk sizes, and host CPU/RAM tuning
     Tuning,
@@ -452,68 +644,146 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum DrivesAction {
+    /// List all named drives registered in ~/.config/swapdrive/drives.toml
     List,
-    Add { name: String, config_path: PathBuf },
-    Rm { name: String },
+    /// Register a drive name pointing to a swapdrive.toml path
+    #[command(after_help = "Mutation mode: executes immediately (updates drives.toml).\n\nExamples:\n  swapdrive drives add studio ./swapdrive.toml --json")]
+    Add {
+        /// Short alias used with `swapdrive -d <name>`
+        name: String,
+        /// Path to the drive's swapdrive.toml file
+        config_path: PathBuf,
+    },
+    /// Remove a named drive from ~/.config/swapdrive/drives.toml (does not delete files)
+    #[command(after_help = "Mutation mode: executes immediately (removes alias only; keeps local files).\n\nExamples:\n  swapdrive drives rm studio --json")]
+    Rm {
+        /// Registered drive alias to remove
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum PinAction {
+    /// Pin a local file or folder so eviction skips it until TTL expiry
+    #[command(after_help = "Mutation mode: executes immediately (writes TTL pin into SQLite).\n\nExamples:\n  swapdrive pin add shot01 renders/shot01.mp4 --reason \"editing\" --ttl-hours 48")]
     Add {
+        /// Unique pin identifier (e.g. active-render)
         id: String,
+        /// Relative file or folder path inside the drive to keep local
         path: String,
+        /// Human-readable reason for pinning this path
         #[arg(long)]
         reason: String,
+        /// Pin lifetime in hours (must be > 0)
         #[arg(long, default_value_t = 72.0)]
         ttl_hours: f64,
+        /// Optional holder label (defaults to [drive].agent)
         #[arg(long)]
         holder: Option<String>,
     },
+    /// List active (or --all including expired) hot pins
     List {
+        /// Include expired pins in the listing
         #[arg(long)]
         all: bool,
     },
+    /// Remove a hot pin by ID
+    #[command(after_help = "Mutation mode: executes immediately (deletes pin row from SQLite).\n\nExamples:\n  swapdrive pin rm shot01 --json")]
     Rm {
+        /// Pin identifier to remove
         id: String,
     },
+    /// Delete expired pins from the local SQLite state database
+    #[command(after_help = "Mutation mode: executes immediately (prunes expired pins in SQLite).\n\nExamples:\n  swapdrive pin gc --json")]
     Gc,
 }
 
 #[derive(Subcommand)]
 enum MountAction {
+    /// Start the rootless macOS read-only NFS mount for this drive
+    #[command(after_help = "Mutation mode: starts background read-only NFS mount immediately.\n\nExamples:\n  swapdrive mount start --json")]
     Start,
+    /// Unmount and stop the active NFS mount for this drive
+    #[command(after_help = "Mutation mode: unmounts and stops active NFS mount immediately.\n\nExamples:\n  swapdrive mount stop --json")]
     Stop,
+    /// Show current mount directory, engine, PID, read-only status, and STOP flag
     Status,
+    /// Check STOP file and unmount immediately if STOP is present (exits 2 when STOP is set)
+    #[command(after_help = "Mutation mode: unmounts immediately if .swapdrive/STOP is set (exits 2 on STOP).\n\nExamples:\n  swapdrive mount check-stop --json")]
     CheckStop,
     #[command(hide = true)]
     WatchStop,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum AuthRole {
+    Ro,
+    Rw,
+}
+
+impl AuthRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum FeedbackCategory {
+    Bug,
+    Feature,
+    Idea,
+    Perf,
+    Ux,
+    Format,
+    Other,
+}
+
+impl FeedbackCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Feature => "feature",
+            Self::Idea => "idea",
+            Self::Perf => "perf",
+            Self::Ux => "ux",
+            Self::Format => "format",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum AuthAction {
-    /// Check auth availability and (for Google Drive) connected profile quotas
+    /// Check credential availability and (for Google Drive) connected profile quotas
     Status {
         /// Query live Google Drive storageQuota from `/drive/v3/about`
         #[arg(long)]
         refresh: bool,
     },
-    /// Store access key, secret key, and endpoint in macOS Keychain reading 3 lines from stdin
+    /// Store access key, secret key, and endpoint in macOS Keychain (3 lines on stdin)
+    #[command(after_help = "Mutation mode: writes credentials into macOS Keychain immediately.\n\nExamples:\n  printf '%s\\n%s\\n%s\\n' \"$AK\" \"$SK\" \"$EP\" | swapdrive auth set-keychain --role ro")]
     SetKeychain {
-        #[arg(long, default_value = "ro")]
-        role: String,
+        /// Credential role to store
+        #[arg(long, value_enum, default_value_t = AuthRole::Ro)]
+        role: AuthRole,
     },
-    /// Interactive OAuth2 PKCE login for a remote storage provider (alias: add)
+    /// Interactive OAuth2 PKCE login for a remote storage provider
     #[command(visible_alias = "add")]
     Login {
+        /// Remote provider to log in to
         #[command(subcommand)]
         provider: LoginProvider,
     },
     /// Remove saved OAuth credentials for a provider profile
     Logout {
+        /// Remote provider to log out of
         #[command(subcommand)]
         provider: LogoutProvider,
     },
-    /// List logged-in Google Drive OAuth profiles, free storage, and 24h upload headroom (alias: profiles)
+    /// List Google Drive profiles, free quota, and 24h headroom
     #[command(visible_alias = "profiles")]
     GdriveProfiles {
         /// Query live `storageQuota` for every logged-in Google account from Google Drive API
@@ -524,7 +794,8 @@ enum AuthAction {
 
 #[derive(Subcommand)]
 enum LoginProvider {
-    /// Connect a Google Drive account using sandboxed `drive.file` OAuth2 PKCE (isolated from macOS Drive app)
+    /// Connect Google Drive via sandboxed `drive.file` OAuth2 PKCE (isolated from Drive app)
+    #[command(after_help = "Mutation mode: writes OAuth profile token locally after browser consent.\n\nExamples:\n  swapdrive auth login gdrive --credentials-json client_secret.json")]
     Gdrive {
         /// Optional custom profile alias (omit to auto-name from your Google account email)
         #[arg(long)]
@@ -535,7 +806,7 @@ enum LoginProvider {
         /// OAuth client ID (alternative to --credentials-json or SWAPDRIVE_GDRIVE_CLIENT_ID)
         #[arg(long)]
         client_id: Option<String>,
-        /// Optional OAuth client secret (alternative to --credentials-json or SWAPDRIVE_GDRIVE_CLIENT_SECRET)
+        /// Optional OAuth client secret (or use SWAPDRIVE_GDRIVE_CLIENT_SECRET)
         #[arg(long)]
         client_secret: Option<String>,
         /// Print the authorization URL instead of launching a local browser automatically
@@ -550,7 +821,9 @@ enum LoginProvider {
 #[derive(Subcommand)]
 enum LogoutProvider {
     /// Remove a saved Google Drive OAuth profile token file (by profile slug or email)
+    #[command(after_help = "Mutation mode: removes saved OAuth token file immediately.\n\nExamples:\n  swapdrive auth logout gdrive --profile default --json")]
     Gdrive {
+        /// Saved Google Drive profile slug or email to remove
         #[arg(long, default_value = "default")]
         profile: String,
     },
@@ -560,13 +833,15 @@ enum LogoutProvider {
 enum ScheduleAction {
     /// Print launchd plist (macOS) or systemd user service/timer (Linux)
     Print {
-        /// Format: auto, launchd, or systemd
+        /// Output format: auto, launchd, or systemd
         #[arg(long, default_value = "auto")]
         format: String,
     },
     /// Install and activate periodic `swapdrive auto --execute` background timer
+    #[command(after_help = "Mutation mode: installs and loads OS background timer immediately.\n\nExamples:\n  swapdrive schedule install --json")]
     Install,
     /// Unload and remove periodic background timer
+    #[command(after_help = "Mutation mode: unloads and deletes OS background timer immediately.\n\nExamples:\n  swapdrive schedule uninstall --json")]
     Uninstall,
     /// Check whether the background maintenance timer is installed and active
     Status,
@@ -575,31 +850,37 @@ enum ScheduleAction {
 #[derive(Subcommand)]
 enum ManifestAction {
     /// Export a zero-LIST canonical JSON manifest with deterministic manifest_sha256
+    #[command(after_help = "Examples:\n  swapdrive manifest export --index-only -o manifest.json.zst --json\n\nSee also: swapdrive manifest view, swapdrive manifest verify")]
     Export {
-        #[arg(long, value_enum, default_value_t = engine::ManifestFormat::Standard)]
+        /// Format
+        #[arg(long, value_enum, value_name = "FMT", default_value_t = engine::ManifestFormat::Standard)]
         format: engine::ManifestFormat,
+        /// Write manifest atomically to this file path (defaults to stdout)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
-        /// Filter returned entries to paths under this prefix (anchored to global manifest_sha256)
+        /// Filter entries under this prefix (anchored to global manifest_sha256)
         #[arg(long)]
         prefix: Option<String>,
         /// Filter returned entries verified at or after this ISO-8601 timestamp
         #[arg(long)]
         since: Option<String>,
-        /// Cursor pagination: return only entries with path strictly greater than this value
+        /// Cursor pagination: entries with path strictly greater than this
         #[arg(long)]
         after: Option<String>,
         /// Maximum number of entries to return in this view
         #[arg(long)]
         limit: Option<usize>,
-        /// Read SQLite remote_index only (zero filesystem walk; scales to 100+ concurrent readers)
+        /// Read SQLite remote_index only (zero walk; scales to 100+ readers)
         #[arg(long)]
         index_only: bool,
-        /// Compress output manifest with zstd (also auto-enabled when --output ends with .zst)
+        /// Compress manifest with zstd (auto-enabled when --output ends .zst)
         #[arg(long)]
         zstd: bool,
+        /// Overwrite an existing --output file
+        #[arg(long)]
+        force: bool,
     },
-    /// Strictly read-only filtered view over a local manifest file or pinned remote manifest object
+    /// Read-only filtered view over a local or pinned remote manifest file
     View {
         /// Local manifest file path or (with --from-remote) remote object key
         source: String,
@@ -615,14 +896,14 @@ enum ManifestAction {
         /// Filter returned entries verified at or after this ISO-8601 timestamp
         #[arg(long)]
         since: Option<String>,
-        /// Cursor pagination: return only entries with path strictly greater than this value
+        /// Cursor pagination: entries with path strictly greater than this
         #[arg(long)]
         after: Option<String>,
         /// Maximum number of entries to return in this view
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Verify manifest schema, canonical manifest_sha256, CAS key invariants, and optional RO remote state
+    /// Verify manifest schema, canonical manifest_sha256, CAS keys, and optional remote state
     Verify {
         /// Local manifest file path or (with --from-remote) remote object key
         source: String,
@@ -642,13 +923,13 @@ enum ManifestAction {
         old: String,
         /// Target manifest path or (with --from-remote / --new-from-remote) remote object key
         new: String,
-        /// Fetch both old and new manifests from the remote bucket using read-only auth.ro
+        /// Fetch both manifests from remote bucket using read-only auth.ro
         #[arg(long)]
         from_remote: bool,
-        /// Fetch only the old manifest from the remote bucket using read-only auth.ro
+        /// Fetch old manifest from remote bucket using read-only auth.ro
         #[arg(long)]
         old_from_remote: bool,
-        /// Fetch only the new manifest from the remote bucket using read-only auth.ro
+        /// Fetch new manifest from remote bucket using read-only auth.ro
         #[arg(long)]
         new_from_remote: bool,
         /// Pin expected canonical manifest_sha256 for the old manifest
@@ -660,7 +941,7 @@ enum ManifestAction {
         /// Filter changes to paths under this component-bounded prefix
         #[arg(long)]
         prefix: Option<String>,
-        /// Cursor pagination: return only changes with path strictly greater than this value
+        /// Cursor pagination: changes with path strictly greater than this
         #[arg(long)]
         after: Option<String>,
         /// Maximum number of change entries to return
@@ -671,18 +952,19 @@ enum ManifestAction {
 
 #[derive(Subcommand)]
 enum ArchiveAction {
-    /// 1-RTT single-file immutable publish (no repo walk, enforces STOP, secrets, SQLite, and conditional-create)
+    /// 1-RTT single-file immutable publish (enforces STOP, secrets, SQLite, create-only)
+    #[command(after_help = "Dry-run polarity: previews hash and target key by default; pass --execute to upload.\n\nExamples:\n  swapdrive archive put report.parquet --create-only\n  swapdrive archive put report.parquet --create-only --execute --json")]
     Put {
         /// Local regular file to publish
         file: PathBuf,
-        /// Explicit remote object key override (defaults to configured CAS/path layout)
+        /// Remote object key override (default: configured layout)
         #[arg(long)]
         key: Option<String>,
-        /// Logical relative path recorded in manifest/index (defaults to path relative to drive root)
-        #[arg(long)]
+        /// Logical relative path in manifest/index (default: path in drive)
+        #[arg(long, value_name = "PATH")]
         logical_path: Option<String>,
-        /// Storage class override (`standard` or `standard-ia`)
-        #[arg(long, value_enum)]
+        /// Storage class
+        #[arg(long, value_enum, value_name = "CLASS")]
         storage_class: Option<config::StorageClass>,
         /// Enforce atomic conditional-create (`If-None-Match: *`)
         #[arg(long, alias = "immutable")]
@@ -690,18 +972,19 @@ enum ArchiveAction {
         /// Actually upload (default is dry-run)
         #[arg(long)]
         execute: bool,
-        /// Publish directly to remote without acquiring local write.lock or updating SQLite index
+        /// Publish directly without local write.lock or SQLite update
         #[arg(long)]
         no_index: bool,
     },
-    /// Create a consistent point-in-time SQLite snapshot via read-only VACUUM INTO + PRAGMA quick_check
+    /// Create a consistent SQLite snapshot via read-only VACUUM INTO + quick_check
+    #[command(after_help = "Dry-run polarity: plans snapshot without writing or uploading by default; pass --execute to run.\n\nExamples:\n  swapdrive archive snapshot-sqlite app.db -o snap.sqlite.zst --execute")]
     SnapshotSqlite {
         /// Path to the live SQLite database file
         db: PathBuf,
-        /// Write the verified snapshot artifact to this local path atomically
+        /// Write verified snapshot atomically to this local path
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
-        /// Store uncompressed .sqlite instead of zstd-compressed .sqlite.zst
+        /// Store uncompressed .sqlite instead of zstd .sqlite.zst
         #[arg(long)]
         no_compress: bool,
         /// Publish the verified snapshot to the configured remote bucket
@@ -711,46 +994,52 @@ enum ArchiveAction {
         #[arg(long)]
         key: Option<String>,
         /// Logical relative path in manifest/index when --publish is set
-        #[arg(long)]
+        #[arg(long, value_name = "PATH")]
         logical_path: Option<String>,
-        /// Storage class override when --publish is set (`standard` or `standard-ia`)
-        #[arg(long, value_enum)]
+        /// Storage class (--publish)
+        #[arg(long, value_enum, value_name = "CLASS")]
         storage_class: Option<config::StorageClass>,
-        /// Enforce atomic conditional-create (`If-None-Match: *`) when --publish is set
+        /// Enforce conditional-create (`If-None-Match: *`) with --publish
         #[arg(long, alias = "immutable")]
         create_only: bool,
         /// Actually snapshot/write/upload (default is dry-run)
         #[arg(long)]
         execute: bool,
-        /// Skip local write.lock and SQLite index update when --publish is set
+        /// Skip local write.lock and SQLite index update with --publish
         #[arg(long)]
         no_index: bool,
+        /// Overwrite an existing --out snapshot file
+        #[arg(long)]
+        force: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum RemoteAction {
-    /// Emit a complete read-only object inventory with keys, sizes, etags, timestamps, and digest
+    /// Emit read-only object inventory with keys, sizes, etags, timestamps, and digest
     Inventory,
 }
 
 #[derive(Subcommand)]
 enum CatalogAction {
-    /// Show local SQLite catalog schema version, disk size, WAL/journal size, and cold offload state
+    /// Show SQLite catalog schema version, disk/WAL/journal size, and cold offload state
     Status,
-    /// Compact the local catalog into split-layer Merkle v2 format (lossless, atomic; dry-run unless --execute)
+    /// Compact local catalog to split-layer Merkle v2 (lossless, dry-run unless --execute)
+    #[command(after_help = "Dry-run polarity: measures savings without modifying swapdrive.sqlite; pass --execute.\n\nExamples:\n  swapdrive catalog compact\n  swapdrive catalog compact --execute --json")]
     Compact {
         /// Actually rewrite and atomically swap swapdrive.sqlite (default is dry-run)
         #[arg(long)]
         execute: bool,
     },
-    /// Compact, zstd-compress, upload, and replace local SQLite catalog with a <4 KiB pointer stub
+    /// Compact, zstd-compress, upload, and replace SQLite catalog with a <4 KiB stub
+    #[command(after_help = "Dry-run polarity: estimates compressed size without uploading; pass --execute to offload.\n\nExamples:\n  swapdrive catalog offload --execute --json")]
     Offload {
         /// Actually upload and remove local swapdrive.sqlite (default is dry-run)
         #[arg(long)]
         execute: bool,
     },
-    /// Restore a cold-offloaded catalog from remote using read-only auth.ro with SHA-256 verification
+    /// Restore a cold-offloaded catalog via read-only auth.ro with SHA-256 verification
+    #[command(after_help = "Dry-run polarity: previews hydration bytes by default; pass --execute to download and restore.\n\nExamples:\n  swapdrive catalog hydrate --execute --json")]
     Hydrate {
         /// Actually download, verify, and restore local swapdrive.sqlite (default is dry-run)
         #[arg(long)]
@@ -760,15 +1049,18 @@ enum CatalogAction {
 
 #[derive(Subcommand)]
 enum TelemetryAction {
-    /// Disable anonymous telemetry (writes telemetry = false to ~/.config/swapdrive/config.toml)
+    /// Disable anonymous telemetry (sets telemetry = false in ~/.config/swapdrive/config.toml)
+    #[command(after_help = "Mutation mode: updates ~/.config/swapdrive/config.toml immediately.\n\nExamples:\n  swapdrive telemetry disable --json")]
     Disable,
     /// Re-enable anonymous telemetry
+    #[command(after_help = "Mutation mode: updates ~/.config/swapdrive/config.toml immediately.\n\nExamples:\n  swapdrive telemetry enable --json")]
     Enable,
     /// Show current telemetry status, env overrides, install_id, endpoint, and last ping time
     Status,
     /// Print the exact zero-PII JSON payload that would be sent (makes zero network requests)
     Preview,
     /// Rotate the local random anonymous install_id to a brand-new UUIDv4
+    #[command(after_help = "Mutation mode: rotates local random install_id immediately.\n\nExamples:\n  swapdrive telemetry reset-id --json")]
     ResetId,
     #[command(name = "_emit", hide = true)]
     InternalEmit,
@@ -784,6 +1076,9 @@ struct TelemetryHook {
 
 fn cmd_label(cmd: &Cmd) -> &'static str {
     match cmd {
+        Cmd::Search { .. } => "search",
+        Cmd::Describe { .. } => "describe",
+        Cmd::Explain { .. } => "explain",
         Cmd::Init { .. } => "init",
         Cmd::Config { .. } => "config",
         Cmd::Drives { .. } => "drives",
@@ -827,6 +1122,414 @@ fn cmd_label(cmd: &Cmd) -> &'static str {
     }
 }
 
+fn parse_env_output_mode() -> Result<bool> {
+    match std::env::var("SWAPDRIVE_OUTPUT") {
+        Ok(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "" | "human" | "text" => Ok(false),
+                "json" => Ok(true),
+                _ => Err(error::SwapError::invalid_arg(format!(
+                    "invalid SWAPDRIVE_OUTPUT={raw:?}; expected \"json\", \"human\", or \"text\""
+                ))),
+            }
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+fn validate_global_set_overrides(overrides: &[String]) -> Result<()> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(overrides.len());
+    for ov in overrides {
+        let Some((key, _)) = ov.split_once('=') else {
+            return Err(error::SwapError::invalid_arg(format!(
+                "invalid --set override {ov:?}; expected KEY=VALUE (e.g. --set budget.hot_cap_bytes=16GiB)"
+            )));
+        };
+        let clean_key = key.trim();
+        introspect::validate_config_override_key(clean_key)?;
+        keys.push(clean_key);
+    }
+    let base_cfg = SwapConfig::fully_populated_for_schema();
+    let mut base_val = toml::Value::try_from(&base_cfg)
+        .map_err(|e| error::SwapError::config(format!("schema config serialization failed: {e}")))?;
+    for ov in overrides {
+        config::apply_toml_override(&mut base_val, ov)
+            .map_err(|e| error::SwapError::invalid_arg(format!("invalid --set override {ov:?}: {e:#}")))?;
+    }
+    let parsed: SwapConfig = base_val.try_into().map_err(|e| {
+        error::SwapError::invalid_arg(format!(
+            "invalid --set override value: {e}"
+        ))
+    })?;
+    // Validate single-key invariants eagerly without cross-checking synthetic defaults
+    // (e.g. overriding `budget.hot_cap_bytes=1GiB` alone must not fail against the synthetic
+    // default `low_water_bytes=12GiB`; real cross-field checks run in `SwapConfig::load_with_overrides`).
+    if keys.contains(&"backend.endpoint") {
+        if let Some(ref ep) = parsed.backend.endpoint {
+            if !ep.trim().is_empty() {
+                auth::validate_https_endpoint(ep.trim()).map_err(|e| {
+                    error::SwapError::invalid_arg(format!(
+                        "invalid --set override value for backend.endpoint: {e:#}"
+                    ))
+                })?;
+            }
+        }
+    }
+    if keys.contains(&"backend.gdrive_api_base") {
+        if let Some(ref base) = parsed.backend.gdrive_api_base {
+            if !base.trim().is_empty() {
+                auth::validate_https_endpoint(base.trim()).map_err(|e| {
+                    error::SwapError::invalid_arg(format!(
+                        "invalid --set override value for backend.gdrive_api_base: {e:#}"
+                    ))
+                })?;
+            }
+        }
+    }
+    if keys.contains(&"backend.gdrive_profile") {
+        if let Some(ref prof) = parsed.backend.gdrive_profile {
+            gdrive::sanitize_profile_name(prof).map_err(|e| {
+                error::SwapError::invalid_arg(format!(
+                    "invalid --set override value for backend.gdrive_profile: {e:#}"
+                ))
+            })?;
+        }
+    }
+    if keys.contains(&"backend.storage_usd_per_gb_month")
+        && (!parsed.backend.storage_usd_per_gb_month.is_finite()
+            || parsed.backend.storage_usd_per_gb_month < 0.0)
+    {
+        return Err(error::SwapError::invalid_arg(
+            "invalid --set override value: backend.storage_usd_per_gb_month must be finite and >= 0",
+        ));
+    }
+    if keys.contains(&"budget.max_monthly_usd") {
+        if let Some(max_usd) = parsed.budget.max_monthly_usd {
+            if !max_usd.is_finite() || max_usd < 0.0 {
+                return Err(error::SwapError::invalid_arg(
+                    "invalid --set override value: budget.max_monthly_usd must be finite and >= 0",
+                ));
+            }
+        }
+    }
+    if keys.contains(&"layout.cas_prefix_shard")
+        && parsed.layout.cas_prefix_shard != 0
+        && parsed.layout.cas_prefix_shard != 2
+    {
+        return Err(error::SwapError::invalid_arg(format!(
+            "invalid --set override value: layout.cas_prefix_shard must be 0 or 2 (got {})",
+            parsed.layout.cas_prefix_shard
+        )));
+    }
+    if keys.contains(&"scan.follow_symlinks") && parsed.scan.follow_symlinks {
+        return Err(error::SwapError::invalid_arg(
+            "invalid --set override value: scan.follow_symlinks = true is forbidden by swapdrive safety standards",
+        ));
+    }
+    if keys.contains(&"scan.secret_name_regex") {
+        regex::Regex::new(&parsed.scan.secret_name_regex).map_err(|e| {
+            error::SwapError::invalid_arg(format!(
+                "invalid --set override value for scan.secret_name_regex: {e}"
+            ))
+        })?;
+    }
+    if keys.contains(&"scan.secret_content_regex") {
+        regex::bytes::Regex::new(&parsed.scan.secret_content_regex).map_err(|e| {
+            error::SwapError::invalid_arg(format!(
+                "invalid --set override value for scan.secret_content_regex: {e}"
+            ))
+        })?;
+    }
+    if keys.contains(&"scan.volatile_name_regex") {
+        regex::Regex::new(&parsed.scan.volatile_name_regex).map_err(|e| {
+            error::SwapError::invalid_arg(format!(
+                "invalid --set override value for scan.volatile_name_regex: {e}"
+            ))
+        })?;
+    }
+    if keys.contains(&"budget.mirror_paths") {
+        scan::build_globset(&config::expand_dir_globs(&parsed.budget.mirror_paths)).map_err(|e| {
+            error::SwapError::invalid_arg(format!(
+                "invalid --set override value for budget.mirror_paths: {e:#}"
+            ))
+        })?;
+    }
+    if keys.contains(&"budget.hot_cap_bytes")
+        && keys.contains(&"budget.low_water_bytes")
+        && parsed.budget.low_water_bytes > parsed.budget.hot_cap_bytes
+    {
+        return Err(error::SwapError::invalid_arg(format!(
+            "invalid --set override value: budget.low_water_bytes ({}) cannot exceed budget.hot_cap_bytes ({})",
+            parsed.budget.low_water_bytes, parsed.budget.hot_cap_bytes
+        )));
+    }
+    if keys.contains(&"transfer.http1_only")
+        && keys.contains(&"transfer.http2_only")
+        && parsed.transfer.http1_only
+        && parsed.transfer.http2_only
+    {
+        return Err(error::SwapError::invalid_arg(
+            "invalid --set override value: transfer.http1_only and transfer.http2_only cannot both be true",
+        ));
+    }
+    Ok(())
+}
+
+fn is_preformatted_diag_line(raw_line: &str) -> bool {
+    let t = raw_line.trim_start();
+    if t.starts_with('|') || t.starts_with('^') {
+        return true;
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && t[digits..].trim_start().starts_with('|')
+}
+
+fn print_human_error(env: &error::ErrorEnvelope) {
+    let mut first = true;
+    for raw_line in env.error.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if first {
+            eprintln!("swapdrive: {trimmed}");
+            first = false;
+        } else if is_preformatted_diag_line(raw_line) {
+            eprintln!("  {}", raw_line.trim_end());
+        } else {
+            eprintln!("  {trimmed}");
+        }
+    }
+    if first {
+        eprintln!("swapdrive: error");
+    }
+    if !env.hint.is_empty() {
+        eprintln!("hint: {}", env.hint);
+    }
+    if let Some(ref next) = env.next_command {
+        eprintln!("try:  {next}");
+    }
+}
+
+/// Merge positional CLI targets with optional `--from-stdin` paths.
+/// Returns `Ok(None)` when `--from-stdin` was passed and produced zero targets
+/// (so piped callers get a safe 0-target no-op instead of silently scanning `.`).
+fn resolve_targets_with_stdin(
+    paths: &[String],
+    from_stdin: bool,
+    null_delim: bool,
+) -> Result<Option<Vec<String>>> {
+    if !from_stdin {
+        return Ok(Some(paths.to_vec()));
+    }
+    let mut out = paths.to_vec();
+    let mut raw = Vec::new();
+    io::stdin()
+        .read_to_end(&mut raw)
+        .context("failed reading target paths from stdin")?;
+    if null_delim {
+        for chunk in raw.split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let s = std::str::from_utf8(chunk)
+                .map_err(|_| error::SwapError::invalid_arg("stdin contains non-UTF-8 path"))?;
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        }
+    } else {
+        let text = String::from_utf8(raw)
+            .map_err(|_| error::SwapError::invalid_arg("stdin contains non-UTF-8 path"))?;
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if !trimmed.trim().is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn needs_tokio_runtime(cmd: &Cmd) -> bool {
+    !matches!(
+        cmd,
+        Cmd::Search { .. }
+            | Cmd::Describe { .. }
+            | Cmd::Explain { .. }
+            | Cmd::Init { .. }
+            | Cmd::Config { .. }
+            | Cmd::Drives { .. }
+            | Cmd::Status { remote: false, .. }
+            | Cmd::Plan { .. }
+            | Cmd::Push { execute: false, .. }
+            | Cmd::Pull {
+                dry_run: true,
+                manifest: None,
+                ..
+            }
+            | Cmd::Ls { .. }
+            | Cmd::Info { .. }
+            | Cmd::Mv { .. }
+            | Cmd::Rm { .. }
+            | Cmd::Gc { .. }
+            | Cmd::Onboard { .. }
+            | Cmd::Agent { .. }
+            | Cmd::Verify {
+                remote: false,
+                deep: false,
+                ..
+            }
+            | Cmd::Pin { .. }
+            | Cmd::Schedule { .. }
+            | Cmd::Insights { .. }
+            | Cmd::Telemetry {
+                action: TelemetryAction::Disable
+                    | TelemetryAction::Enable
+                    | TelemetryAction::Status
+                    | TelemetryAction::Preview
+                    | TelemetryAction::ResetId
+            }
+    )
+}
+
+fn non_global_positionals(raw_args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for arg in raw_args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-c" | "--config" | "-d" | "--drive" | "--set") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--config=")
+            || arg.starts_with("--drive=")
+            || arg.starts_with("--set=")
+            || arg == "--json"
+            || arg == "-h"
+            || arg == "--help"
+            || arg == "-V"
+            || arg == "--version"
+        {
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn is_root_help_args(raw_args: &[String]) -> bool {
+    let pos = non_global_positionals(raw_args);
+    pos.is_empty() || (pos.len() == 1 && pos[0] == "help")
+}
+
+fn guess_subcommand_from_raw_args(raw_args: &[String]) -> Option<String> {
+    let pos = non_global_positionals(raw_args);
+    let slice = if pos.first().map(String::as_str) == Some("help") {
+        &pos[1..]
+    } else {
+        &pos[..]
+    };
+    if slice.is_empty() {
+        return None;
+    }
+    // Check longest exact command spec first (3-word, 2-word, 1-word).
+    for len in (1..=slice.len().min(3)).rev() {
+        let cand = slice[..len].join(" ");
+        if let Some(spec) = introspect::find_command_spec(&cand) {
+            return Some(spec.path.to_string());
+        }
+    }
+    // Check parent command namespaces (describe supports `describe manifest`, `describe auth`, etc.).
+    let first_low = slice[0].to_ascii_lowercase();
+    let prefix = format!("{first_low} ");
+    if introspect::COMMAND_SPECS
+        .iter()
+        .any(|s| s.path.starts_with(&prefix))
+    {
+        return Some(first_low);
+    }
+    None
+}
+
+fn parse_byte_size_arg(flag: &str, raw: &str) -> Result<ByteSize> {
+    ByteSize::from_str(raw)
+        .map_err(|e| error::SwapError::invalid_arg(format!("invalid value for {flag}: {e}")))
+}
+
+fn format_display_key(key: &str, _max_len: usize) -> String {
+    error::escape_path_controls(key)
+}
+
+fn check_global_output_path_guard(
+    cli: &Cli,
+    out_path: &Path,
+    extra_drives: &[(PathBuf, SwapConfig)],
+    label: &str,
+) -> Result<()> {
+    if ops::is_unconditionally_protected_output_path(out_path, None) {
+        return Err(error::SwapError::refused(format!(
+            "refusing {label} on protected control/metadata, stub, or symlink path: {}",
+            out_path.display()
+        )));
+    }
+    if extra_drives
+        .iter()
+        .any(|(r, c)| ops::is_protected_output_path(r, c, out_path))
+    {
+        return Err(error::SwapError::refused(format!(
+            "refusing {label} on protected control/metadata or stub path: {}",
+            out_path.display()
+        )));
+    }
+    // Also check active `-c`/`-d`, cwd drive config (even if unregistered), and all registered drives.
+    let mut candidate_cfgs: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = config::discover_config(cli.config.as_deref(), cli.drive.as_deref()) {
+        candidate_cfgs.push(p);
+    }
+    if cli.config.is_some() || cli.drive.is_some() {
+        if let Ok(p) = config::discover_config(None, None) {
+            if !candidate_cfgs.contains(&p) {
+                candidate_cfgs.push(p);
+            }
+        }
+    }
+    if let Ok(reg) = DriveRegistry::load() {
+        for raw_path in reg.drives.values() {
+            let expanded = auth::expand_tilde(raw_path);
+            if !candidate_cfgs.contains(&expanded) {
+                candidate_cfgs.push(expanded);
+            }
+        }
+    }
+    for cfg_path in candidate_cfgs {
+        if let Ok((cfg, can)) = SwapConfig::load_with_overrides(&cfg_path, &cli.overrides) {
+            let root = cfg.resolve_root(&can);
+            if ops::is_protected_output_path(&root, &cfg, out_path) {
+                return Err(error::SwapError::refused(format!(
+                    "refusing {label} on protected control/metadata or stub path: {}",
+                    out_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_cfg_hook(cli: &Cli, hook: &mut TelemetryHook) -> Result<(SwapConfig, PathBuf, PathBuf)> {
     let (cfg, can, root) = load_cfg(cli)?;
     hook.cfg = Some(cfg.clone());
@@ -843,7 +1546,120 @@ fn load_cfg(cli: &Cli) -> Result<(SwapConfig, PathBuf, PathBuf)> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    // Keep Rust's default SIGPIPE=SIG_IGN and exit 0 cleanly on closed stdout pipes (e.g.
+    // `swapdrive describe --all --json | head -n 1` under `set -o pipefail`) with empty stderr.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        let low = msg.to_ascii_lowercase();
+        if low.contains("failed printing to stdout")
+            && (low.contains("broken pipe") || low.contains("os error 32"))
+        {
+            std::process::exit(0);
+        }
+        default_panic_hook(info);
+    }));
+
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() == 2 {
+        match raw_args[1].as_str() {
+            "--help" | "-h" => {
+                print!("{}", introspect::render_grouped_root_help());
+                std::process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("swapdrive {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    let cli_has_json = raw_args.iter().skip(1).any(|a| a == "--json");
+    let env_json = match parse_env_output_mode() {
+        Ok(b) => b,
+        Err(e) => {
+            let env = error::diagnose_error(&e);
+            if cli_has_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&env).unwrap_or_else(|_| {
+                        "{\"ok\":false,\"kind\":\"invalid_arg\",\"exit_code\":2}".to_string()
+                    })
+                );
+            } else {
+                print_human_error(&env);
+            }
+            std::process::exit(env.exit_code);
+        }
+    };
+    let want_json_early = env_json || cli_has_json;
+
+    let mut cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            match err.kind() {
+                ErrorKind::DisplayHelp => {
+                    if is_root_help_args(&raw_args) {
+                        print!("{}", introspect::render_grouped_root_help());
+                    } else {
+                        let _ = err.print();
+                    }
+                    std::process::exit(0);
+                }
+                ErrorKind::DisplayVersion => {
+                    let _ = err.print();
+                    std::process::exit(0);
+                }
+                ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    if want_json_early {
+                        let guessed = guess_subcommand_from_raw_args(&raw_args);
+                        let env = error::diagnose_usage(&err.to_string(), guessed.as_deref());
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&env).unwrap_or_else(|_| {
+                                "{\"ok\":false,\"kind\":\"usage\",\"exit_code\":2}".to_string()
+                            })
+                        );
+                    } else if is_root_help_args(&raw_args) {
+                        eprint!("{}", introspect::render_grouped_root_help());
+                    } else {
+                        eprint!("{}", error::redact_sensitive(&err.to_string()));
+                    }
+                    std::process::exit(2);
+                }
+                _ => {
+                    let guessed = guess_subcommand_from_raw_args(&raw_args);
+                    let env = error::diagnose_usage(&err.to_string(), guessed.as_deref());
+                    if want_json_early {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&env).unwrap_or_else(|_| {
+                                "{\"ok\":false,\"kind\":\"usage\",\"exit_code\":2}".to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("{}", env.error);
+                        if !env.hint.is_empty() {
+                            eprintln!("hint: {}", env.hint);
+                        }
+                        if let Some(ref next) = env.next_command {
+                            eprintln!("try:  {next}");
+                        }
+                    }
+                    std::process::exit(2);
+                }
+            }
+        }
+    };
+    if env_json {
+        cli.json = true;
+    }
     let want_json = cli.json;
     let is_internal_emit = matches!(
         cli.cmd,
@@ -851,12 +1667,11 @@ fn main() {
             action: TelemetryAction::InternalEmit
         }
     );
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
     if is_internal_emit {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
         rt.block_on(telemetry::run_internal_emit());
         std::process::exit(0);
     }
@@ -864,21 +1679,37 @@ fn main() {
     let is_telemetry_cmd = matches!(cli.cmd, Cmd::Telemetry { .. });
     let is_local_only_or_feedback = matches!(
         cli.cmd,
-        Cmd::Insights { .. } | Cmd::Feedback { .. } | Cmd::Onboard { .. }
+        Cmd::Insights { .. }
+            | Cmd::Feedback { .. }
+            | Cmd::Onboard { .. }
+            | Cmd::Search { .. }
+            | Cmd::Describe { .. }
+            | Cmd::Explain { .. }
     );
     let cmd_name = cmd_label(&cli.cmd);
-    let noticed_this_run =
-        telemetry::maybe_show_one_time_notice(want_json, is_telemetry_cmd);
+    let noticed_this_run = if is_local_only_or_feedback {
+        false
+    } else {
+        telemetry::maybe_show_one_time_notice(want_json, is_telemetry_cmd)
+    };
 
     let mut hook = TelemetryHook::default();
-    let res = rt.block_on(run(&cli, &mut hook));
+    let res = if needs_tokio_runtime(&cli.cmd) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(run(&cli, &mut hook))
+    } else {
+        futures::executor::block_on(run(&cli, &mut hook))
+    };
 
     let error_kind = match &res {
         Ok(_) => "none",
         Err(e) => error::error_kind_for(e),
     };
     // Never ping in the same invocation that just disclosed telemetry, nor during `telemetry`,
-    // local-only `insights`, dry-run/explicit `feedback`, or read-only `onboard`.
+    // local-only `insights`/`search`/`describe`/`explain`, dry-run/explicit `feedback`, or `onboard`.
     if !is_telemetry_cmd
         && !is_local_only_or_feedback
         && !noticed_this_run
@@ -897,30 +1728,168 @@ fn main() {
     let code = match res {
         Ok(c) => c,
         Err(e) => {
-            let exit_code = error::exit_code_for(&e);
-            let msg = error::redact_sensitive(&format!("{e:#}"));
+            if e.chain().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::BrokenPipe)
+            }) {
+                std::process::exit(0);
+            }
+            let env = error::diagnose_error(&e);
             if want_json {
-                let kind = error::error_kind_for(&e);
                 println!(
                     "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "kind": kind,
-                        "exit_code": exit_code,
-                        "error": msg,
+                    serde_json::to_string_pretty(&env).unwrap_or_else(|_| {
+                        format!(
+                            "{{\"ok\":false,\"kind\":{:?},\"exit_code\":{},\"error\":{:?}}}",
+                            env.kind, env.exit_code, env.error
+                        )
                     })
                 );
             } else {
-                eprintln!("swapdrive: {msg}");
+                print_human_error(&env);
             }
-            exit_code
+            env.exit_code
         }
     };
     std::process::exit(code);
 }
 
 async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
+    // Validate global `--set KEY=VALUE` overrides eagerly (syntax, key, value type, endpoint
+    // safety, and SwapConfig invariants) for EVERY subcommand including config-free commands.
+    validate_global_set_overrides(&cli.overrides)?;
+
     match &cli.cmd {
+        Cmd::Search {
+            query,
+            kind,
+            capability,
+            tag,
+            limit,
+        } => {
+            let joined = query.join(" ");
+            let rep = introspect::run_search(
+                &joined,
+                kind,
+                capability.as_deref(),
+                tag.as_deref(),
+                *limit,
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if rep.hits.is_empty() {
+                println!(
+                    "no matches for {:?} (try `swapdrive describe` or `swapdrive explain`)",
+                    rep.query
+                );
+            } else {
+                println!(
+                    "search {:?}: showing {}/{} match(es)",
+                    rep.query, rep.shown, rep.total_matches
+                );
+                for h in &rep.hits {
+                    println!("  [{:<6}] {:<26} {}", h.kind, h.id, h.summary);
+                    println!("           next: {}", h.next_cmd);
+                }
+            }
+            Ok(0)
+        }
+
+        Cmd::Describe { target, globals } => {
+            match introspect::run_describe(target, *globals, cli.json)? {
+                introspect::DescribeOutput::Json(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                introspect::DescribeOutput::Text(txt) => {
+                    print!("{txt}");
+                }
+            }
+            Ok(0)
+        }
+
+        Cmd::Explain { topic, path } => match topic.as_deref() {
+            None => {
+                let list = introspect::list_explain_topics();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    println!("SwapDrive mental-model topics:");
+                    for t in &list.topics {
+                        println!("  {:<14} {}", t.topic, t.title);
+                    }
+                    println!("\n{}", list.hint);
+                }
+                Ok(0)
+            }
+            Some(t) if t.eq_ignore_ascii_case("path") => {
+                let target_path = path.as_deref().ok_or_else(|| {
+                    error::SwapError::invalid_arg(
+                        "explain path requires a file path, e.g. `swapdrive explain path renders/shot01.mp4`",
+                    )
+                })?;
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+                let rep = introspect::run_explain_path(&root, &cfg, target_path)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!("path:       {} (drive={})", rep.info.path, rep.info.drive);
+                    println!(
+                        "state:      {} ({} logical, {} private)",
+                        rep.info.state,
+                        ByteSize::format_binary(rep.info.logical_bytes),
+                        ByteSize::format_binary(rep.info.private_bytes)
+                    );
+                    println!("policy:     {} ({})", rep.info.policy, rep.info.policy_reason);
+                    if let Some(ref why) = rep.info.why_keep {
+                        println!("why_keep:   {why}");
+                    }
+                    if let Some(ref key) = rep.info.object_key {
+                        println!("object_key: {key}");
+                    }
+                    if !rep.next_commands.is_empty() {
+                        println!("next:");
+                        for cmd in &rep.next_commands {
+                            println!("  {cmd}");
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            Some(t) => {
+                if let Some(card) = introspect::find_explain_topic(t) {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "schema_version": introspect::INTROSPECT_SCHEMA_VERSION,
+                                "mode": "topic",
+                                "topic": card,
+                            }))?
+                        );
+                    } else {
+                        println!("{}\n{}\n", card.title, card.overview);
+                        for row in card.rows {
+                            println!("  {:<16} {}", row.term, row.behavior);
+                        }
+                        if !card.examples.is_empty() {
+                            println!("\nExamples:");
+                            for ex in card.examples {
+                                println!("  {ex}");
+                            }
+                        }
+                    }
+                    Ok(0)
+                } else {
+                    let suggestion = introspect::suggest_explain_topic(t)
+                        .map(|s| format!("; did you mean \"{s}\"?"))
+                        .unwrap_or_else(|| ".".to_string());
+                    Err(error::SwapError::invalid_arg(format!(
+                        "unknown explain topic \"{t}\"{suggestion} Run `swapdrive explain` for all topics or `swapdrive explain path <file>` for a file"
+                    )))
+                }
+            }
+        },
+
         Cmd::Init {
             preset,
             name,
@@ -930,33 +1899,90 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             force,
             register,
         } => {
-            if output.exists() && !force {
-                return Err(error::SwapError::refused(format!(
-                    "{} already exists; pass --force to overwrite",
-                    output.display()
-                )));
-            }
+            ops::check_output_file_writable(output, *force, "init --output", None)?;
             let cwd_name = std::env::current_dir()?
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("project")
                 .to_string();
-            let drv_name = name.clone().unwrap_or(cwd_name);
-            let bkt = bucket
-                .clone()
-                .unwrap_or_else(|| format!("swapdrive-{}", drv_name.to_ascii_lowercase()));
+            let drv_name = if let Some(ref explicit_name) = name {
+                config::validate_drive_name(explicit_name)?;
+                explicit_name.clone()
+            } else {
+                config::sanitize_slug(&cwd_name)
+            };
+            let preset_kind = match *preset {
+                Preset::Local => config::BackendKind::Local,
+                Preset::Gdrive => config::BackendKind::Gdrive,
+                _ => config::BackendKind::R2,
+            };
+            let bkt = if let Some(ref explicit_bucket) = bucket {
+                config::validate_bucket_name(explicit_bucket, preset_kind)?;
+                explicit_bucket.clone()
+            } else {
+                config::default_bucket_for_slug(*preset, &drv_name)
+            };
             let mut cfg = SwapConfig::from_preset(*preset, &drv_name, &bkt);
             onboard::apply_gdrive_profile_selection(&mut cfg, gdrive_profile.as_deref())?;
-            cfg.validate()?;
+            cfg.validate().map_err(|e| {
+                if e.chain().any(|c| c.downcast_ref::<error::SwapError>().is_some()) {
+                    e
+                } else {
+                    error::SwapError::invalid_arg(format!("{e:#}"))
+                }
+            })?;
+            let preset_name = format!("{preset:?}").to_ascii_lowercase();
             let body = format!(
-                "# swapdrive.toml - per-drive tunable hot/cold storage and mirror config (preset: {:?})\n# Docs: https://github.com/basedanarki/swapdrive\n\n{}",
-                preset,
+                "# swapdrive.toml - per-drive tunable hot/cold storage and mirror config (preset: {preset_name})\n# Docs: https://github.com/basedanarki/swapdrive\n\n{}",
                 toml::to_string_pretty(&cfg)?
             );
-            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
+            let abs_out = if output.is_absolute() {
+                output.clone()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(output)
+            };
+            let norm_out = ops::normalize_path_best_effort(&abs_out);
+            let leaf_name = output
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let norm_leaf = norm_out
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let mut init_protected = ops::path_has_protected_dir_component(&norm_out)
+                || ops::path_has_protected_dir_component(output)
+                || leaf_name.eq_ignore_ascii_case("stop")
+                || norm_leaf.eq_ignore_ascii_case("stop")
+                || ops::strip_suffix_ci(leaf_name, config::DEFAULT_STUB_SUFFIX).is_some()
+                || ops::strip_suffix_ci(norm_leaf, config::DEFAULT_STUB_SUFFIX).is_some();
+            if !init_protected {
+                if let Ok(p) = config::discover_config(cli.config.as_deref(), cli.drive.as_deref()) {
+                    if let Ok((existing_cfg, can)) =
+                        SwapConfig::load_with_overrides(&p, &cli.overrides)
+                    {
+                        let existing_root = existing_cfg.resolve_root(&can);
+                        if ops::strip_suffix_ci(leaf_name, &existing_cfg.drive.stub_suffix).is_some()
+                            || ops::strip_suffix_ci(norm_leaf, &existing_cfg.drive.stub_suffix)
+                                .is_some()
+                            || existing_cfg.stop_file_path(&existing_root).is_some_and(|sf| {
+                                ops::path_eq_or_within_ci(&norm_out, &sf)
+                            })
+                        {
+                            init_protected = true;
+                        }
+                    }
+                }
             }
-            fs::write(output, body)?;
+            if init_protected {
+                return Err(error::SwapError::refused(format!(
+                    "refusing init --output on protected control/metadata or stub path: {}",
+                    output.display()
+                )));
+            }
+            apfs::write_file_atomic_nofollow(output, body.as_bytes())?;
             let can = output.canonicalize().unwrap_or_else(|_| output.clone());
             if *register {
                 let mut reg = DriveRegistry::load()?;
@@ -982,17 +2008,18 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 );
             } else {
                 let gdrive_note = if cfg.backend.kind == config::BackendKind::Gdrive {
-                    format!(", gdrive_profile={}", cfg.primary_gdrive_profile())
+                    format!(" gdrive_profile={}", cfg.primary_gdrive_profile())
                 } else {
                     String::new()
                 };
+                let summary = format!(
+                    "initialized drive={} preset={} bucket={}{}",
+                    cfg.drive.name, preset_name, cfg.backend.bucket, gdrive_note
+                );
+                println!("{}", summary);
                 println!(
-                    "initialized {} (drive={}, preset={:?}, bucket={}{})",
-                    can.display(),
-                    cfg.drive.name,
-                    preset,
-                    cfg.backend.bucket,
-                    gdrive_note
+                    "  config: {}",
+                    format_display_key(&can.display().to_string(), 86)
                 );
             }
             Ok(0)
@@ -1013,13 +2040,13 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 } else {
                     for row in info.as_array().unwrap() {
                         println!(
-                            "{:<10} layout={:<9} comp={:<4} cap={:<7} {}",
+                            "{:<10} layout={:<9} comp={:<4} cap={}",
                             row["name"].as_str().unwrap(),
                             row["layout"].as_str().unwrap(),
                             row["pack_compression"].as_str().unwrap(),
                             row["hot_cap"].as_str().unwrap(),
-                            row["use"].as_str().unwrap()
                         );
+                        println!("           {}", row["use"].as_str().unwrap());
                     }
                 }
                 Ok(0)
@@ -1030,7 +2057,8 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&cfg)?);
                 } else {
                     let t = cfg.effective_transfer_tuning();
-                    println!("# effective config from {}", can.display());
+                    let clean_can = error::escape_path_controls(&can.display().to_string());
+                    println!("# effective config from {clean_can}");
                     println!(
                         "# effective transfer tuning (source={}, host={} cores / {} RAM): up={} dn={} chunk={} range_thresh={} range_chunk={} range_conc={} h1={} h2={} pool={}",
                         t.tuning_source,
@@ -1056,7 +2084,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&t)?);
                 } else {
-                    println!("config:          {}", can.display());
+                    println!("config:          {}", format_display_key(&can.display().to_string(), 79));
                     println!("provider:        {}", cfg.telemetry_provider_name());
                     println!(
                         "host:            {} CPU cores, {} RAM",
@@ -1080,18 +2108,36 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             }
             ConfigAction::Validate => {
                 let (cfg, can, root) = load_cfg_hook(cli, hook)?;
+                if cfg.backend.kind == config::BackendKind::Local {
+                    if let Some(ref raw_lp) = cfg.backend.local_path {
+                        let lp_dir = cfg.resolve_under_root(&root, raw_lp);
+                        remote::check_local_remote_root_no_symlinks(&lp_dir)?;
+                    }
+                }
                 if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "config": can.display().to_string(),
-                            "drive": cfg.drive.name,
-                            "root": root.display().to_string(),
-                        }))?
-                    );
+                    let mut obj = serde_json::json!({
+                        "ok": true,
+                        "config": can.display().to_string(),
+                        "drive": cfg.drive.name,
+                        "root": root.display().to_string(),
+                    });
+                    if !cfg.unknown_key_warnings.is_empty() {
+                        obj["warnings"] = serde_json::json!(cfg.unknown_key_warnings);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&obj)?);
                 } else {
-                    println!("ok: {} (drive={}, root={})", can.display(), cfg.drive.name, root.display());
+                    let clean_can = error::escape_path_controls(&can.display().to_string());
+                    let clean_root = error::escape_path_controls(&root.display().to_string());
+                    println!(
+                        "ok: {clean_can} (drive={}, root={clean_root})",
+                        cfg.drive.name
+                    );
+                    if !cfg.unknown_key_warnings.is_empty() {
+                        eprintln!(
+                            "warning: unknown config key(s) ignored: {}",
+                            cfg.unknown_key_warnings.join(", ")
+                        );
+                    }
                 }
                 Ok(0)
             }
@@ -1104,33 +2150,95 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&reg.drives)?);
                     } else if reg.drives.is_empty() {
-                        println!("no registered drives ({})", DriveRegistry::path().display());
+                        let line = format!(
+                            "no registered drives ({})",
+                            format_display_key(&DriveRegistry::path().display().to_string(), 70)
+                        );
+                        println!("{}", line);
                     } else {
                         for (k, v) in &reg.drives {
                             let ok = Path::new(v).is_file();
-                            println!("{:<16} {}{}", k, v, if ok { "" } else { "  [MISSING]" });
+                            let suf = if ok { "" } else { "  [MISSING]" };
+                            let ck = error::escape_path_controls(k);
+                            let cv = error::escape_path_controls(v);
+                            let line = format!("{:<16} {}{}", ck, cv, suf);
+                            if line.len() <= 96 {
+                                println!("{line}");
+                            } else {
+                                println!("{}{}", format_display_key(&ck, 82), suf);
+                                println!("  {}", format_display_key(&cv, 94));
+                            }
                         }
                     }
                 }
                 DrivesAction::Add { name, config_path } => {
-                    let can = config_path
-                        .canonicalize()
-                        .with_context(|| format!("missing {}", config_path.display()))?;
+                    config::validate_drive_name(name)?;
+                    let md = fs::metadata(config_path).map_err(|e| {
+                        error::SwapError::invalid_arg(format!(
+                            "cannot locate config {}: {e}",
+                            config_path.display()
+                        ))
+                    })?;
+                    if md.is_dir() {
+                        let suggested = config_path.join("swapdrive.toml");
+                        return Err(error::SwapError::invalid_arg(format!(
+                            "{} is a directory; pass the path to a SwapDrive config file (for example `{}`)",
+                            config_path.display(),
+                            suggested.display()
+                        )));
+                    }
+                    if !md.is_file() {
+                        return Err(error::SwapError::invalid_arg(format!(
+                            "{} is not a regular config file",
+                            config_path.display()
+                        )));
+                    }
+                    let (_, can) = SwapConfig::load_with_overrides(config_path, &[])?;
                     reg.drives.insert(name.clone(), can.display().to_string());
                     reg.save()?;
-                    println!("registered drive {name} -> {}", can.display());
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "added": true,
+                                "name": name,
+                                "config_path": can.display().to_string(),
+                                "registry_path": DriveRegistry::path().display().to_string(),
+                            }))?
+                        );
+                    } else {
+                        let clean_can = error::escape_path_controls(&can.display().to_string());
+                        let line = format!("registered drive {name} -> {clean_can}");
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!("registered drive {}", format_display_key(name, 78));
+                            println!("  -> {}", format_display_key(&clean_can, 91));
+                        }
+                    }
                 }
                 DrivesAction::Rm { name } => {
                     let removed = reg.drives.remove(name).is_some();
                     reg.save()?;
-                    println!(
-                        "{}",
-                        if removed {
-                            format!("removed drive {name}")
-                        } else {
-                            format!("drive {name} not found")
-                        }
-                    );
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "removed": removed,
+                                "name": name,
+                                "registry_path": DriveRegistry::path().display().to_string(),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            if removed {
+                                format!("removed drive {name}")
+                            } else {
+                                format!("drive {name} not found")
+                            }
+                        );
+                    }
                 }
             }
             Ok(0)
@@ -1142,18 +2250,20 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
-                    "drive: {} ({})  backend: {}://{}/{}  layout: {}  engine: {}",
-                    rep.drive,
-                    rep.scan_root,
-                    rep.backend_kind,
-                    rep.bucket,
-                    rep.prefix,
-                    rep.layout_mode,
-                    rep.transfer_engine
+                let drive_line = format!("drive: {} ({})", rep.drive, rep.scan_root);
+                if drive_line.chars().count() <= 96 {
+                    println!("{drive_line}");
+                } else {
+                    println!("drive: {}", format_display_key(&rep.drive, 88));
+                    println!("root:  {}", format_display_key(&rep.scan_root, 88));
+                }
+                let dest_line = format!(
+                    "{}://{}/{}  layout={}  engine={}",
+                    rep.backend_kind, rep.bucket, rep.prefix, rep.layout_mode, rep.transfer_engine
                 );
+                println!("dest:  {}", dest_line);
                 println!(
-                    "local: {} files  private={}  physical={}  logical={}  (scan {:.1} ms)",
+                    "local: {} files  private={}  physical={}  logical={} ({:.1} ms)",
                     rep.local_files,
                     ByteSize::format_binary(rep.local_private_bytes),
                     ByteSize::format_binary(rep.local_physical_bytes),
@@ -1162,21 +2272,35 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 );
                 if rep.sparse_savings_bytes > 0 || rep.clone_savings_bytes > 0 {
                     println!(
-                        "apfs:  sparse_saved={}  clone_saved={} ({} zero-private clone files)",
+                        "apfs:  sparse_saved={}  clone_saved={} ({} zero-private clones)",
                         ByteSize::format_binary(rep.sparse_savings_bytes),
                         ByteSize::format_binary(rep.clone_savings_bytes),
                         rep.clone_shared_files
                     );
                 }
-                println!(
-                    "cap:   {} / {} ({:.1}%)  low_water={}  status={}{}",
-                    ByteSize::format_binary(rep.effective_used_bytes),
-                    ByteSize::format_binary(rep.hot_cap_bytes),
-                    rep.hot_utilization_pct,
-                    ByteSize::format_binary(rep.low_water_bytes),
-                    if rep.over_cap { "OVER CAP" } else { "within cap" },
-                    if rep.mount_cache_counted_in_cap { " (incl. vfs-cache)" } else { "" }
-                );
+                if !cfg.budget.enabled && rep.hot_cap_bytes == 0 {
+                    println!(
+                        "cap:   {} (budget disabled){}",
+                        ByteSize::format_binary(rep.effective_used_bytes),
+                        if rep.mount_cache_counted_in_cap { " (incl. vfs-cache)" } else { "" }
+                    );
+                } else {
+                    println!(
+                        "cap:   {} / {} ({:.1}%)  low_water={}  status={}{}",
+                        ByteSize::format_binary(rep.effective_used_bytes),
+                        ByteSize::format_binary(rep.hot_cap_bytes),
+                        rep.hot_utilization_pct,
+                        ByteSize::format_binary(rep.low_water_bytes),
+                        if !cfg.budget.enabled {
+                            "budget disabled"
+                        } else if rep.over_cap {
+                            "OVER CAP"
+                        } else {
+                            "within cap"
+                        },
+                        if rep.mount_cache_counted_in_cap { " (incl. vfs-cache)" } else { "" }
+                    );
+                }
                 if rep.mount_cache_files > 0 {
                     println!(
                         "cache: {} files  physical={}  logical={}  sparse_saved={}",
@@ -1197,17 +2321,28 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 } else {
                     String::new()
                 };
+                let egress_note = match rep.backend_kind.as_str() {
+                    "r2" => " ($0 egress)",
+                    "gdrive" => " ($0 included quota)",
+                    "local" => " (local disk)",
+                    _ => "",
+                };
                 println!(
-                    "cold:  {} active stubs ({}){}  indexed={} objs ({})  est=${:.4}/mo ($0 egress)",
+                    "cold:  {} stubs ({}){}  indexed={} objs ({})",
                     rep.offloaded_stubs,
                     ByteSize::format_binary(rep.offloaded_bytes),
                     stub_extra,
                     rep.indexed_remote_objects,
                     ByteSize::format_binary(rep.indexed_remote_bytes),
-                    rep.est_monthly_storage_usd
                 );
+                println!("cost:  est=${:.4}/mo{egress_note}", rep.est_monthly_storage_usd);
                 if let (Some(lo), Some(lb)) = (rep.live_remote_objects, rep.live_remote_bytes) {
-                    println!("r2:    live={} objs ({})", lo, ByteSize::format_binary(lb));
+                    println!(
+                        "live:  {} objs ({}) on {}",
+                        lo,
+                        ByteSize::format_binary(lb),
+                        rep.backend_kind
+                    );
                 }
                 println!(
                     "host:  free={}  floor={} ({})  pins={} ({})  mount={}  STOP={}",
@@ -1220,10 +2355,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if rep.stop_present { "SET" } else { "absent" }
                 );
                 if let Some(ref lease) = rep.active_write_lease {
-                    println!(
-                        "lease: active writer op={} pid={} scope={} started={}",
-                        lease.op, lease.pid, lease.scope, lease.started_at
+                    let lease_line = format!(
+                        "active writer op={} pid={} scope={} started={}",
+                        lease.op,
+                        lease.pid,
+                        format_display_key(&lease.scope, 48),
+                        lease.started_at
                     );
+                    println!("lease: {}", lease_line);
                 }
                 if rep.excluded.mount_boundary > 0 || rep.excluded.secret_name > 0 {
                     println!(
@@ -1235,6 +2374,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         rep.excluded.browser_profile_dirs
                     );
                 }
+                if rep.excluded.unreadable > 0 {
+                    println!(
+                        "warning: {} unreadable path(s) skipped (permission denied)",
+                        rep.excluded.unreadable
+                    );
+                }
                 if !rep.top_dirs.is_empty() {
                     println!("top dirs (by APFS private bytes):");
                     for d in &rep.top_dirs {
@@ -1242,7 +2387,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             "  {:>10}  ({:>6} files)  {}",
                             ByteSize::format_binary(d.private_bytes),
                             d.files,
-                            d.path
+                            format_display_key(&d.path, 62)
                         );
                     }
                 }
@@ -1257,7 +2402,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
+                let plan_hdr = format!(
                     "plan for {}: used={} cap={} low_water={} need_free={}",
                     rep.drive,
                     ByteSize::format_binary(rep.used_private_bytes),
@@ -1265,6 +2410,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     ByteSize::format_binary(rep.low_water_bytes),
                     ByteSize::format_binary(rep.need_to_free_bytes)
                 );
+                println!("{}", plan_hdr);
                 println!(
                     "plannable: {} files ({} private, {} atomic clone groups)",
                     rep.plannable_files,
@@ -1272,14 +2418,30 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     rep.plannable_clone_groups
                 );
                 for c in &rep.candidates {
-                    println!(
+                    let grp = c.clone_group.as_deref().map(|g| format!(" [{g}]")).unwrap_or_default();
+                    let row = format!(
                         "  {:>10}  {:>6.1}h  {} -> {}{}",
                         ByteSize::format_binary(c.bytes),
                         c.age_secs / 3600.0,
                         c.path,
                         c.key,
-                        c.clone_group.as_deref().map(|g| format!(" [{g}]")).unwrap_or_default()
+                        grp
                     );
+                    if row.len() <= 96 {
+                        println!("{row}");
+                    } else {
+                        println!(
+                            "  {:>10}  {:>6.1}h  {}",
+                            ByteSize::format_binary(c.bytes),
+                            c.age_secs / 3600.0,
+                            format_display_key(&c.path, 72)
+                        );
+                        println!(
+                            "              -> {}{}",
+                            format_display_key(&c.key, 78usize.saturating_sub(grp.len())),
+                            grp
+                        );
+                    }
                 }
                 if !rep.kept_bytes_by_reason.is_empty() {
                     println!("kept local by reason:");
@@ -1288,6 +2450,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     for (k, v) in pairs {
                         println!("  {:>10}  {k}", ByteSize::format_binary(*v));
                     }
+                }
+                if rep.unreadable_paths > 0 {
+                    println!(
+                        "warning: {} unreadable path(s) skipped (permission denied)",
+                        rep.unreadable_paths
+                    );
                 }
             }
             Ok(0)
@@ -1301,13 +2469,35 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             force_keep_local,
             skip_keep,
             create_only,
+            from_stdin,
+            null_delim,
         } => {
+            let Some(eff_paths) = resolve_targets_with_stdin(paths, *from_stdin, *null_delim)? else {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "execute": *execute,
+                            "evict": *evict,
+                            "matched_files": 0,
+                            "uploaded_objects": 0,
+                            "uploaded_bytes": 0,
+                            "evict_offloaded": [],
+                            "failed": [],
+                            "note": "stdin provided zero target paths; nothing to push",
+                        }))?
+                    );
+                } else {
+                    println!("push: 0 target paths from stdin (no-op)");
+                }
+                return Ok(0);
+            };
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = engine::run_push(
                 &root,
                 &cfg,
-                paths,
+                &eff_paths,
                 *execute,
                 *evict,
                 *pack,
@@ -1319,8 +2509,13 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
-                    "{} push {}: matched={} skipped_keep={} hashed={} reused={} already_remote={} deduped={} {}={} objs ({}) packed={} evicted={} refused={} failed={} ({:.1} ms)",
+                let sec_part = if rep.skipped_secret_or_sqlite > 0 {
+                    format!(" skipped_secret={}", rep.skipped_secret_or_sqlite)
+                } else {
+                    String::new()
+                };
+                let push_hdr = format!(
+                    "{} push {}: matched={} skipped_keep={}{sec_part} hashed={} reused={} already_remote={}",
                     if rep.execute { "[EXECUTE]" } else { "[DRY-RUN]" },
                     rep.drive,
                     rep.matched_files,
@@ -1328,21 +2523,44 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     rep.hashed_files,
                     rep.reused_hashes,
                     rep.already_remote,
+                );
+                println!("{}", push_hdr);
+                let (up_label, up_objs, up_bytes, ev_label, ev_cnt) = if rep.execute {
+                    (
+                        "uploaded",
+                        rep.uploaded_objects,
+                        rep.uploaded_bytes,
+                        "evicted",
+                        rep.evict_offloaded.len(),
+                    )
+                } else {
+                    (
+                        "would_upload",
+                        rep.would_upload_objects,
+                        rep.would_upload_bytes,
+                        "would_evict",
+                        rep.would_evict.len(),
+                    )
+                };
+                let summary = format!(
+                    "{up_label}={up_objs} objs ({}) deduped={} packed={} {ev_label}={ev_cnt} refused={} failed={} ({:.1} ms)",
+                    ByteSize::format_binary(up_bytes),
                     rep.deduped_in_batch,
-                    if rep.execute { "uploaded" } else { "would_upload" },
-                    rep.uploaded_objects,
-                    ByteSize::format_binary(rep.uploaded_bytes),
                     rep.packed_files,
-                    rep.evict_offloaded.len(),
                     rep.evict_refused.len(),
                     rep.failed.len(),
                     rep.elapsed_ms
                 );
+                println!("  {}", summary);
+                let root_pfx = format!("{}/", root.display());
                 for f in rep.failed.iter().take(20) {
-                    println!("  FAILED  {}: {}", f.path, f.why);
+                    let clean_why = f.why.replace(&root_pfx, "");
+                    let line = format!("{}: {}", format_display_key(&f.path, 60), clean_why);
+                    println!("  FAILED  {}", line);
                 }
                 for r in rep.evict_refused.iter().take(20) {
-                    println!("  KEPT    {}: {}", r.path, r.why);
+                    let line = format!("{}: {}", format_display_key(&r.path, 60), r.why);
+                    println!("  KEPT    {}", line);
                 }
             }
             Ok(if rep.failed.is_empty() { 0 } else { 1 })
@@ -1352,14 +2570,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let mb = match max_bytes {
-                Some(s) => Some(ByteSize::from_str(s)?.as_u64()),
+                Some(s) => Some(parse_byte_size_arg("--max-bytes", s)?.as_u64()),
                 None => None,
             };
             let rep = engine::run_enforce(&root, &cfg, *execute, mb).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
+                let line = format!(
                     "{} enforce {}: used {} -> {} (cap={}, low_water={}, freed={})",
                     if rep.execute { "[EXECUTE]" } else { "[DRY-RUN]" },
                     rep.drive,
@@ -1369,22 +2587,38 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     ByteSize::format_binary(rep.low_water_bytes),
                     ByteSize::format_binary(rep.freed_bytes),
                 );
+                println!("{}", line);
                 if let Some(ref sk) = rep.skipped {
-                    println!("  skipped: {sk}");
+                    println!("  skipped: {}", sk);
                 }
                 for x in rep.would_offload.iter().take(25) {
-                    println!("  would offload {:>10}  {}", ByteSize::format_binary(x.bytes), x.path);
+                    println!(
+                        "  would offload {:>10}  {}",
+                        ByteSize::format_binary(x.bytes),
+                        format_display_key(&x.path, 68)
+                    );
                 }
                 for x in rep.offloaded.iter().take(25) {
-                    println!(
+                    let row = format!(
                         "  offloaded     {:>10}  (freed {})  {}",
                         ByteSize::format_binary(x.bytes),
                         ByteSize::format_binary(x.freed_bytes),
                         x.path
                     );
+                    if row.len() <= 96 {
+                        println!("{row}");
+                    } else {
+                        println!(
+                            "  offloaded     {:>10}  (freed {})",
+                            ByteSize::format_binary(x.bytes),
+                            ByteSize::format_binary(x.freed_bytes),
+                        );
+                        println!("    {}", format_display_key(&x.path, 92));
+                    }
                 }
                 for r in rep.refused.iter().take(25) {
-                    println!("  kept          {}: {}", r.path, r.why);
+                    let line = format!("{}: {}", format_display_key(&r.path, 60), r.why);
+                    println!("  kept          {}", line);
                 }
             }
             Ok(0)
@@ -1399,15 +2633,60 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             manifest_sha256,
             dest,
             receipt,
+            force,
             deny_ia,
             max_ia_bytes,
+            from_stdin,
+            null_delim,
         } => {
+            if manifest.is_none() && (dest.is_some() || *from_remote || manifest_sha256.is_some()) {
+                return Err(error::SwapError::invalid_arg(
+                    "--dest, --from-remote, and --manifest-sha256 require --manifest <path|key>",
+                ));
+            }
+            let eff_paths = match resolve_targets_with_stdin(paths, *from_stdin, *null_delim)? {
+                Some(p) => p,
+                None if manifest.is_none() => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": 0,
+                                "failed": 0,
+                                "restored_bytes": 0,
+                                "stub_count": 0,
+                                "items": [],
+                                "note": "stdin provided zero target paths; nothing to pull",
+                            }))?
+                        );
+                    } else {
+                        println!("pull: 0 target paths from stdin (no-op)");
+                    }
+                    return Ok(0);
+                }
+                None => Vec::new(),
+            };
+            let paths = &eff_paths;
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            if let Some(ref rp) = receipt {
+                if ops::is_protected_output_path(&root, &cfg, rp) {
+                    return Err(error::SwapError::refused(format!(
+                        "refusing pull --receipt on protected control/metadata path: {}",
+                        rp.display()
+                    )));
+                }
+                ops::check_output_file_writable(
+                    rp,
+                    *force,
+                    "pull --receipt",
+                    Some(&cfg.drive.stub_suffix),
+                )?;
+            }
             let ia_cap_override = if *deny_ia {
                 Some(0u64)
             } else {
                 match max_ia_bytes {
-                    Some(s) => Some(ByteSize::from_str(s)?.as_u64()),
+                    Some(s) => Some(parse_byte_size_arg("--max-ia-bytes", s)?.as_u64()),
                     None => None,
                 }
             };
@@ -1427,7 +2706,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&rep)?);
                     } else {
-                        println!(
+                        let hdr = format!(
                             "pull DRY-RUN {} (manifest {}): entries={} unique_sha={} logical={} unique={} (dedup_saved={})",
                             rep.drive,
                             &rep.manifest_sha256[..12.min(rep.manifest_sha256.len())],
@@ -1437,9 +2716,10 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             ByteSize::format_binary(rep.unique_sha_bytes),
                             ByteSize::format_binary(rep.dedup_saved_bytes),
                         );
+                        println!("{}", hdr);
                         if rep.standard_ia_entries > 0 {
                             println!(
-                                "  warning: {} entries ({}) are tagged STANDARD_IA (R2 retrieval fees apply){}",
+                                "  warning: {} entries ({}) are tagged STANDARD_IA (retrieval fees apply){}",
                                 rep.standard_ia_entries,
                                 ByteSize::format_binary(rep.standard_ia_bytes),
                                 if rep.within_ia_cap { "" } else { "  [WOULD EXCEED IA CAP]" },
@@ -1477,16 +2757,27 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 } else {
                     for it in &rec.items {
-                        println!(
-                            "{:<13} {:>10}  verified={}  {}{}",
+                        let prefix = format!(
+                            "{:<13} {:>10}  verified={}  ",
                             it.status,
                             ByteSize::format_binary(it.bytes),
                             it.verified,
-                            it.path,
-                            it.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
                         );
+                        let disp = format_display_key(&it.path, 96usize.saturating_sub(prefix.len()));
+                        let full = match it.detail.as_deref() {
+                            Some(d) => format!("{prefix}{disp} ({d})"),
+                            None => format!("{prefix}{disp}"),
+                        };
+                        if full.len() <= 96 {
+                            println!("{full}");
+                        } else {
+                            println!("{prefix}{disp}");
+                            if let Some(d) = it.detail.as_deref() {
+                                println!("  detail: {}", d);
+                            }
+                        }
                     }
-                    println!(
+                    let hdr = format!(
                         "pull {} (manifest {}): {} ok, {} failed, {} restored  receipt_sha256={}",
                         rec.drive,
                         rec.manifest_sha256
@@ -1498,11 +2789,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         ByteSize::format_binary(rec.restored_bytes),
                         &rec.receipt_sha256[..12.min(rec.receipt_sha256.len())],
                     );
+                    println!("{}", hdr);
                 }
                 return Ok(if rec.failed == 0 { 0 } else { 1 });
             }
             if paths.is_empty() {
-                return Err(error::SwapError::refused(
+                return Err(error::SwapError::invalid_arg(
                     "pull requires at least one path or --manifest <source>",
                 ));
             }
@@ -1512,21 +2804,25 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
-                    println!(
-                        "pull DRY-RUN {}: stubs={} (present={}, invalid={})  logical={}  unique_sha={} (dedup_saved={})  packs={} (range_ready={})",
+                    let hdr = format!(
+                        "pull DRY-RUN {}: stubs={} (present={}, invalid={})  packs={} (range_ready={})",
                         rep.drive,
                         rep.stub_count,
                         rep.already_present,
                         rep.invalid_stubs,
-                        ByteSize::format_binary(rep.total_logical_bytes),
-                        ByteSize::format_binary(rep.unique_sha_bytes),
-                        ByteSize::format_binary(rep.dedup_saved_bytes),
                         rep.unique_packs,
                         rep.range_pull_stubs,
                     );
+                    println!("{}", hdr);
+                    println!(
+                        "  bytes: logical={}  unique_sha={} (dedup_saved={})",
+                        ByteSize::format_binary(rep.total_logical_bytes),
+                        ByteSize::format_binary(rep.unique_sha_bytes),
+                        ByteSize::format_binary(rep.dedup_saved_bytes),
+                    );
                     if rep.standard_ia_stubs > 0 {
                         println!(
-                            "  warning: {} stubs ({}) are tagged STANDARD_IA (R2 retrieval fees apply){}",
+                            "  warning: {} stubs ({}) are tagged STANDARD_IA (retrieval fees apply){}",
                             rep.standard_ia_stubs,
                             ByteSize::format_binary(rep.standard_ia_bytes),
                             if rep.within_ia_cap { "" } else { "  [WOULD EXCEED IA CAP]" },
@@ -1539,13 +2835,26 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         ByteSize::format_binary(rep.min_host_free_bytes),
                         if rep.within_floor { "OK" } else { "WOULD BREACH FLOOR" }
                     );
+                    if rep.invalid_stubs > 0 {
+                        eprintln!("swapdrive: {}", &format!(
+                                    "pull {}: {} missing or invalid target(s)",
+                                    rep.drive, rep.invalid_stubs
+                                ));
+                        eprintln!(
+                            "hint: Inspect offloaded stubs and tracked paths with `swapdrive ls --stubs-only`."
+                        );
+                        eprintln!("try:  swapdrive ls --stubs-only --json");
+                    }
                 }
                 if !rep.within_ia_cap {
                     return Ok(2);
                 }
-                return Ok(if rep.within_floor { 0 } else { 4 });
+                if !rep.within_floor {
+                    return Ok(4);
+                }
+                return Ok(if rep.invalid_stubs > 0 { 1 } else { 0 });
             }
-            let rep =
+            let mut rep =
                 engine::run_pull_with_ia_cap(&root, &cfg, paths, *concurrency, ia_cap_override)
                     .await?;
             let receipt_obj = if receipt.is_some() || manifest_sha256.is_some() {
@@ -1555,6 +2864,32 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     &rep,
                     manifest_sha256.clone(),
                 )?;
+                let mut rec_by_path: std::collections::HashMap<&str, &archive::RestoreReceiptItem> =
+                    std::collections::HashMap::with_capacity(rec.items.len());
+                for ri in &rec.items {
+                    rec_by_path.insert(ri.path.as_str(), ri);
+                }
+                for it in &mut rep.items {
+                    if let Some(ri) = rec_by_path.get(it.path.as_str()) {
+                        if !ri.verified && it.status == "present" {
+                            it.status = ri.status.clone();
+                            it.detail = ri.detail.clone();
+                        }
+                    }
+                }
+                rep.ok = rep
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.status == "restored"
+                            || (i.status == "present"
+                                && rec_by_path
+                                    .get(i.path.as_str())
+                                    .map(|r| r.verified)
+                                    .unwrap_or(true))
+                    })
+                    .count();
+                rep.failed = rep.items.len().saturating_sub(rep.ok);
                 if let Some(ref rp) = receipt {
                     archive::write_receipt_atomic(rp, &rec)?;
                 }
@@ -1574,15 +2909,26 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 }
             } else {
                 for it in &rep.items {
-                    println!(
-                        "{:<8} {:>10}  {}{}",
+                    let prefix = format!(
+                        "{:<8} {:>10}  ",
                         it.status,
                         ByteSize::format_binary(it.bytes),
-                        it.path,
-                        it.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
                     );
+                    let disp_path = format_display_key(&it.path, 96usize.saturating_sub(prefix.len()));
+                    let body = match it.detail.as_deref() {
+                        Some(d) => format!("{disp_path} ({d})"),
+                        None => disp_path.clone(),
+                    };
+                    if prefix.len() + body.len() <= 96 {
+                        println!("{prefix}{body}");
+                    } else if let Some(d) = it.detail.as_deref() {
+                        println!("{prefix}{disp_path}");
+                        println!("  detail: {}", d);
+                    } else {
+                        println!("{prefix}{disp_path}");
+                    }
                 }
-                println!(
+                let summary = format!(
                     "pull {}: {} ok, {} failed, {} restored in {:.1} ms",
                     rep.drive,
                     rep.ok,
@@ -1590,6 +2936,13 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     ByteSize::format_binary(rep.restored_bytes),
                     rep.elapsed_ms
                 );
+                if rep.failed > 0 {
+                    eprintln!("swapdrive: {}", summary);
+                    eprintln!("hint: Inspect offloaded stubs and tracked paths with `swapdrive ls --stubs-only`.");
+                    eprintln!("try:  swapdrive ls --stubs-only --json");
+                } else {
+                    println!("{}", summary);
+                }
                 if let Some(ref rec) = receipt_obj {
                     println!(
                         "  receipt_sha256={}",
@@ -1597,7 +2950,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     );
                 }
             }
-            Ok(if rep.failed == 0 { 0 } else { 1 })
+            let receipt_failed = receipt_obj.as_ref().map(|r| r.failed).unwrap_or(0);
+            Ok(if rep.failed == 0 && receipt_failed == 0 {
+                0
+            } else {
+                1
+            })
         }
 
         Cmd::Sync {
@@ -1606,13 +2964,29 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             restore_missing,
             concurrency,
             create_only,
+            from_stdin,
+            null_delim,
         } => {
+            let Some(eff_paths) = resolve_targets_with_stdin(paths, *from_stdin, *null_delim)? else {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "execute": *execute,
+                            "note": "stdin provided zero target paths; nothing to sync",
+                        }))?
+                    );
+                } else {
+                    println!("sync: 0 target paths from stdin (no-op)");
+                }
+                return Ok(0);
+            };
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let rep = ops::run_sync(
                 &root,
                 &cfg,
-                paths,
+                &eff_paths,
                 *execute,
                 *restore_missing,
                 *concurrency,
@@ -1624,21 +2998,27 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             } else {
                 let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
                 if let Some(ref note) = rep.note {
-                    println!("sync {tag} {}: {note}", rep.drive);
+                    let prefix = format!("sync {tag} {}: ", rep.drive);
+                    println!("{}{}", prefix, note);
                 }
                 if let Some(ref p) = rep.push {
-                    println!(
-                        "sync {tag} {}: matched={} uploaded={} ({}) packed={} already_remote={} deduped={} failed={} ({:.1} ms)",
+                    let (up_label, up_objs, up_bytes) = if rep.execute {
+                        ("uploaded", p.uploaded_objects, p.uploaded_bytes)
+                    } else {
+                        ("would_upload", p.would_upload_objects, p.would_upload_bytes)
+                    };
+                    let line = format!(
+                        "sync {tag} {}: matched={} {up_label}={up_objs} ({}) packed={} already_remote={} deduped={} failed={} ({:.1} ms)",
                         rep.drive,
                         p.matched_files,
-                        p.uploaded_objects,
-                        ByteSize::format_binary(p.uploaded_bytes),
+                        ByteSize::format_binary(up_bytes),
                         p.packed_files,
                         p.already_remote,
                         p.deduped_in_batch,
                         p.failed.len(),
                         rep.elapsed_ms,
                     );
+                    println!("{}", line);
                 }
                 if let Some(ref r) = rep.restore {
                     println!(
@@ -1666,7 +3046,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let mb = max_bytes
                 .as_deref()
-                .map(ByteSize::from_str)
+                .map(|s| parse_byte_size_arg("--max-bytes", s))
                 .transpose()?
                 .map(|b| b.as_u64());
             let rep = ops::run_auto(&root, &cfg, *execute, *push_cold, mb, *stale_secs).await?;
@@ -1705,22 +3085,33 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     },
                     None => "push_cold=off".into(),
                 };
-                println!(
-                    "auto {tag} {}: reconciled={}  {}  {}  enforce_freed={}  gc(pins={}, temp={}, orphans={})  ({:.1} ms)",
+                let auto_hdr = format!(
+                    "auto {tag} {}: reconciled={}  {}  {}",
                     rep.drive,
                     rep.reconciled.len(),
                     sync_msg,
                     push_cold_msg,
+                );
+                println!("{}", auto_hdr);
+                let auto_tail = format!(
+                    "enforce_freed={}  gc(pins={}, temp={}, orphans={})  ({:.1} ms)",
                     ByteSize::format_binary(rep.enforce.freed_bytes),
                     rep.gc.expired_pins,
                     rep.gc.stale_temp_entries,
                     rep.gc.orphan_hash_rows,
                     rep.elapsed_ms,
                 );
+                println!("  {}", auto_tail);
                 if let Some(ref pc) = rep.push_cold {
                     if let Some(ref reason) = pc.circuit_breaker_reason {
-                        println!("  circuit_breaker: {reason}");
+                        println!("  circuit_breaker: {}", reason);
                     }
+                }
+                if rep.unreadable_paths > 0 {
+                    println!(
+                        "  warning: {} unreadable path(s) skipped (permission denied)",
+                        rep.unreadable_paths
+                    );
                 }
             }
             let push_cold_failed = rep
@@ -1742,14 +3133,18 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
-                println!(
-                    "gc {tag} {}: expired_pins={}  stale_temp={} ({})  orphan_hashes={}  wal_checkpointed={}  journal={}->{}  catalog={}->{} (compacted={})  ({:.1} ms)",
+                let gc_hdr = format!(
+                    "gc {tag} {}: expired_pins={}  stale_temp={} ({})  orphan_hashes={}  wal_ckpt={}",
                     rep.drive,
                     rep.expired_pins,
                     rep.stale_temp_entries,
                     ByteSize::format_binary(rep.reclaimed_temp_bytes),
                     rep.orphan_hash_rows,
                     rep.wal_checkpointed,
+                );
+                println!("{}", gc_hdr);
+                let gc_tail = format!(
+                    "journal={}->{}  catalog={}->{} (compacted={})  ({:.1} ms)",
                     ByteSize::format_binary(rep.journal_before_bytes),
                     ByteSize::format_binary(rep.journal_after_bytes),
                     ByteSize::format_binary(rep.catalog_before_bytes),
@@ -1757,6 +3152,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     rep.catalog_compacted,
                     rep.elapsed_ms,
                 );
+                println!("  {}", gc_tail);
             }
             Ok(0)
         }
@@ -1764,34 +3160,110 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
         Cmd::Ls {
             paths,
             stubs_only,
+            state,
+            policy,
+            globs,
+            min_size,
+            max_size,
+            sort,
+            desc,
+            paths_only,
+            null_delim,
             limit,
         } => {
+            if let Some(ref st) = state {
+                let low = st.to_ascii_lowercase();
+                if !matches!(
+                    low.as_str(),
+                    "hot" | "mirrored" | "offloaded" | "both" | "corrupt_stub"
+                ) {
+                    return Err(error::SwapError::invalid_arg(format!(
+                        "invalid --state {st:?}; expected one of: hot, mirrored, offloaded, both, corrupt_stub"
+                    )));
+                }
+            }
+            if let Some(ref pol) = policy {
+                let low = pol.to_ascii_lowercase();
+                if !matches!(low.as_str(), "keep" | "mirror" | "offload") {
+                    return Err(error::SwapError::invalid_arg(format!(
+                        "invalid --policy {pol:?}; expected one of: keep, mirror, offload"
+                    )));
+                }
+            }
+            let min_bytes = min_size
+                .as_deref()
+                .map(|s| parse_byte_size_arg("--min-size", s))
+                .transpose()?
+                .map(|b| b.as_u64());
+            let max_bytes = max_size
+                .as_deref()
+                .map(|s| parse_byte_size_arg("--max-size", s))
+                .transpose()?
+                .map(|b| b.as_u64());
+            let filter = ops::LsFilter {
+                stubs_only: *stubs_only,
+                state: state.clone(),
+                policy: policy.clone(),
+                globs: globs.clone(),
+                min_bytes,
+                max_bytes,
+                sort: *sort,
+                desc: if *desc { Some(true) } else { None },
+                limit: *limit,
+            };
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
-            let rep = ops::run_ls(&root, &cfg, paths, *stubs_only, *limit)?;
-            if cli.json {
+            let rep = ops::run_ls_filtered(&root, &cfg, paths, &filter)?;
+            if *paths_only {
+                use std::io::Write;
+                let stdout = io::stdout();
+                let mut out = io::BufWriter::new(stdout.lock());
+                let sep = if *null_delim { b'\0' } else { b'\n' };
+                for e in &rep.entries {
+                    out.write_all(e.path.as_bytes())?;
+                    out.write_all(&[sep])?;
+                }
+                out.flush()?;
+            } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 for e in &rep.entries {
                     let rng = if e.range_ready { " [range]" } else { "" };
+                    let err_sfx = e
+                        .error
+                        .as_deref()
+                        .map(|m| format!("  [error: {m}]"))
+                        .unwrap_or_default();
                     println!(
-                        "{:<9} {:<7} {:>10}  {}{}",
+                        "{:<12} {:<7} {:>10}  {}{}{}",
                         e.state,
                         e.policy,
                         ByteSize::format_binary(e.bytes),
-                        e.path,
-                        rng
+                        error::escape_path_controls(&e.path),
+                        rng,
+                        err_sfx
                     );
                 }
                 println!(
-                    "ls {}: shown {}/{} (hot={}, mirrored={}, offloaded={})",
+                    "ls {}: shown {}/{} (hot={}, mirrored={}, offloaded={}{})",
                     rep.drive,
                     rep.shown_entries,
                     rep.total_entries,
                     rep.hot_count,
                     rep.mirrored_count,
                     rep.offloaded_count,
+                    if rep.bad_stub_count > 0 {
+                        format!(", corrupt_stub={}", rep.bad_stub_count)
+                    } else {
+                        String::new()
+                    }
                 );
+                if rep.unreadable_paths > 0 {
+                    println!(
+                        "warning: {} unreadable path(s) skipped (permission denied)",
+                        rep.unreadable_paths
+                    );
+                }
             }
             Ok(0)
         }
@@ -1803,11 +3275,16 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!("path:       {}", rep.path);
+                let disp_path = if rep.state == "missing" {
+                    error::redact_sensitive(&rep.path)
+                } else {
+                    rep.path.clone()
+                };
+                println!("path:       {}", format_display_key(&disp_path, 84));
                 println!("state:      {}", rep.state);
-                println!("policy:     {} ({})", rep.policy, rep.policy_reason);
+                println!("policy:     {}", &format!("{} ({})", rep.policy, rep.policy_reason));
                 if let Some(ref w) = rep.why_keep {
-                    println!("why_keep:   {w}");
+                    println!("why_keep:   {}", w);
                 }
                 println!(
                     "size:       {} logical ({} private)",
@@ -1818,12 +3295,13 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("sha256:     {s}");
                 }
                 if let Some(ref k) = rep.object_key {
-                    println!(
-                        "remote:     {} (encoding={}, range_ready={})",
-                        k,
+                    let remote_line = format!(
+                        "{} (encoding={}, range_ready={})",
+                        format_display_key(k, 56),
                         rep.encoding.as_deref().unwrap_or("?"),
                         rep.range_ready
                     );
+                    println!("remote:     {}", remote_line);
                 }
                 if let (Some(off), Some(len)) = (rep.pack_offset, rep.pack_length) {
                     println!("pack_range: offset={off} length={len}");
@@ -1833,6 +3311,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 }
                 if let Some(ref at) = rep.synced_at {
                     println!("synced:     {at}");
+                }
+                if rep.state == "missing" {
+                    let safe_path = error::redact_sensitive(&rep.path);
+                    eprintln!("swapdrive: {}", &format!("info {}: path not found ({})", rep.drive, safe_path));
+                    eprintln!("hint: Inspect tracked files and stubs with `swapdrive ls`.");
+                    eprintln!("try:  swapdrive ls --json");
                 }
             }
             Ok(if rep.state == "missing" { 1 } else { 0 })
@@ -1845,29 +3329,72 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
+                let line = format!(
                     "moved {} -> {} (file={}, stub={})",
                     rep.from, rep.to, rep.moved_file, rep.moved_stub
                 );
+                if line.len() <= 96 {
+                    println!("{line}");
+                } else {
+                    println!(
+                        "moved (file={}, stub={}):",
+                        rep.moved_file, rep.moved_stub
+                    );
+                    println!("  from: {}", format_display_key(&rep.from, 88));
+                    println!("  to:   {}", format_display_key(&rep.to, 88));
+                }
             }
             Ok(0)
         }
 
-        Cmd::Rm { paths, execute } => {
+        Cmd::Rm {
+            paths,
+            execute,
+            from_stdin,
+            null_delim,
+        } => {
+            let Some(eff_paths) = resolve_targets_with_stdin(paths, *from_stdin, *null_delim)? else {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "execute": *execute,
+                            "removed_files": [],
+                            "removed_stubs": [],
+                            "missing": [],
+                            "note": "stdin provided zero target paths; nothing to remove",
+                        }))?
+                    );
+                } else {
+                    println!("rm: 0 target paths from stdin (no-op)");
+                }
+                return Ok(0);
+            };
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
-            let rep = ops::run_rm(&root, &cfg, paths, *execute)?;
+            let rep = ops::run_rm(&root, &cfg, &eff_paths, *execute)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
-                println!(
+                let rm_hdr = format!(
                     "rm {tag} {}: files={} stubs={} missing={} (remote objects retained)",
                     rep.drive,
                     rep.removed_files.len(),
                     rep.removed_stubs.len(),
                     rep.missing.len(),
                 );
+                println!("{}", rm_hdr);
+                if !rep.missing.is_empty() {
+                    eprintln!("swapdrive: {}", &format!(
+                                "rm {}: {} path(s) not found ({})",
+                                rep.drive,
+                                rep.missing.len(),
+                                rep.missing.join(", ")
+                            ));
+                    eprintln!("hint: Inspect tracked files and stubs with `swapdrive ls`.");
+                    eprintln!("try:  swapdrive ls --json");
+                }
             }
             Ok(if rep.missing.is_empty() { 0 } else { 1 })
         }
@@ -1878,35 +3405,63 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             bucket,
             preset,
             write,
+            apply,
             force,
             register,
             mirrors,
             hot_cap,
             gdrive_profile,
         } => {
+            if cli.config.is_some() {
+                return Err(error::SwapError::invalid_arg(
+                    "`onboard` always inspects/writes `<dir>/swapdrive.toml` and does not accept `-c/--config`; pass the target directory path directly or use `swapdrive init --output <path>`",
+                ));
+            }
             let hc = hot_cap
                 .as_deref()
-                .map(ByteSize::from_str)
+                .map(|s| parse_byte_size_arg("--hot-cap", s))
                 .transpose()?;
-            let rep = onboard::run_onboard(
-                path,
-                name.as_deref(),
-                bucket.as_deref(),
-                *preset,
-                *write,
-                *force,
-                *register,
-                mirrors,
-                hc,
-                gdrive_profile.as_deref(),
-            )?;
+            let rep = if *apply {
+                onboard::run_onboard_apply(
+                    path,
+                    name.as_deref(),
+                    bucket.as_deref(),
+                    *preset,
+                    *force,
+                    mirrors,
+                    hc,
+                    gdrive_profile.as_deref(),
+                )
+                .await?
+            } else {
+                onboard::run_onboard(
+                    path,
+                    name.as_deref(),
+                    bucket.as_deref(),
+                    *preset,
+                    *write,
+                    *force,
+                    *register,
+                    mirrors,
+                    hc,
+                    gdrive_profile.as_deref(),
+                )?
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
-                    "onboard {} (preset={}, git={}, harnesses={})",
+                let banner = if *apply {
+                    "[APPLIED]"
+                } else if rep.read_only {
+                    "[READ-ONLY PREVIEW]"
+                } else {
+                    "[WRITTEN]"
+                };
+                let header = format!(
+                    "{banner} onboard {} (preset={}, backend={}, git={}, harnesses={})",
                     rep.drive_name,
                     rep.suggested_preset,
+                    rep.backend_kind,
                     rep.is_git_repo,
                     if rep.detected_harnesses.is_empty() {
                         "none".to_string()
@@ -1914,35 +3469,133 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         rep.detected_harnesses.join(",")
                     }
                 );
+                println!("{}", header);
+                if let Some(ref ex) = rep.existing_config {
+                    let note = if let Some(clean_ex) = ex
+                        .strip_prefix("enclosing drive: ")
+                        .or_else(|| ex.strip_suffix(" (enclosing parent drive)"))
+                    {
+                        if let Some(ref written) = rep.written_config {
+                            format!("enclosing drive: {clean_ex} (nested drive written to {written})")
+                        } else {
+                            format!(
+                                "enclosing drive: {clean_ex} (backend={}; manage from the drive root)",
+                                rep.backend_kind
+                            )
+                        }
+                    } else if let Some(ref written) = rep.written_config {
+                        format!("existing config: {ex} (overwritten at {written})")
+                    } else {
+                        format!(
+                            "existing config: {ex} (backend={}; run `swapdrive doctor` or pass --force to overwrite)",
+                            rep.backend_kind
+                        )
+                    };
+                    println!("  {}", note);
+                }
+                let cost_note = match rep.backend_kind.as_str() {
+                    "gdrive" => " ($0 included quota)".to_string(),
+                    "local" => " (local disk)".to_string(),
+                    "r2" => " ($0 egress)".to_string(),
+                    _ => String::new(),
+                };
                 println!(
-                    "  local={} private ({} logical)  est_offload={}  est_mirror={}  est_r2=${:.4}/mo ($0 egress)",
+                    "  local={} private ({} logical)  offload={}  mirror={}",
                     ByteSize::format_binary(rep.total_private_bytes),
                     ByteSize::format_binary(rep.total_logical_bytes),
                     ByteSize::format_binary(rep.estimated_offload_bytes),
                     ByteSize::format_binary(rep.estimated_mirror_bytes),
-                    rep.estimated_r2_monthly_usd
                 );
                 println!(
-                    "  suggested cap={} / low_water={}",
-                    ByteSize::format_binary(rep.suggested_hot_cap_bytes),
-                    ByteSize::format_binary(rep.suggested_low_water_bytes)
+                    "  est_cost=${:.4}/mo{cost_note}  confidence={}",
+                    rep.estimated_monthly_usd, rep.confidence
                 );
-                for f in rep.folders.iter().take(15) {
+                for ev in &rep.evidence {
+                    if ev.starts_with("Warning:") {
+                        println!("  {}", ev);
+                    }
+                }
+                if rep.root_files_count > 0 {
                     println!(
-                        "  {:<8} {:>10}  {:>6} files  {} ({})",
-                        f.suggested_role,
-                        ByteSize::format_binary(f.private_bytes),
-                        f.files,
-                        f.path,
-                        f.reason
+                        "  root files: {} file(s), {} private ({} logical)",
+                        rep.root_files_count,
+                        ByteSize::format_binary(rep.root_files_private_bytes),
+                        ByteSize::format_binary(rep.root_files_logical_bytes),
                     );
                 }
-                if let Some(ref w) = rep.written_config {
-                    println!("wrote config: {w}");
+                if rep.is_empty_repo {
+                    println!(
+                        "  empty folder detected: suggested hot_cap=0 B (budget disabled until files exist)"
+                    );
                 } else {
-                    println!("\nNext: review folders above, then run `swapdrive onboard --write --bucket <bucket> --register && swapdrive agent setup --write`");
+                    println!(
+                        "  suggested cap={} / low_water={}",
+                        ByteSize::format_binary(rep.suggested_hot_cap_bytes),
+                        ByteSize::format_binary(rep.suggested_low_water_bytes)
+                    );
                 }
-                println!("\n{}", rep.telemetry_disclosure);
+                if !rep.folders.is_empty() {
+                    println!("  folders:");
+                    for f in rep.folders.iter().take(15) {
+                        println!(
+                            "    {:<8} {:>10}  {:>6} files  [{:<6}] {}",
+                            f.suggested_role,
+                            ByteSize::format_binary(if f.private_bytes == 0 && f.logical_bytes > 0 {
+                                f.logical_bytes
+                            } else {
+                                f.private_bytes
+                            }),
+                            f.files,
+                            f.confidence,
+                            format_display_key(&f.path, 52),
+                        );
+                        println!("             {}", f.reason);
+                    }
+                }
+                if !rep.questions.is_empty() && rep.read_only {
+                    println!("\nQuestions to confirm before writing:");
+                    for (idx, q) in rep.questions.iter().enumerate() {
+                        let prefix = format!("  {}. ", idx + 1);
+                        println!("{}{}", prefix, &format!("{} [recommended: {}]", q.question, q.recommended));
+                        if !q.options.is_empty() {
+                            println!("     options: {}", q.options.join(" | "));
+                        }
+                    }
+                }
+                if let Some(ref w) = rep.written_config {
+                    let clean_w = error::escape_path_controls(w);
+                    if clean_w.len() + 14 <= 96 {
+                        println!("\nwrote config: {clean_w}");
+                    } else {
+                        println!("\nwrote config:\n  {}", format_display_key(&clean_w, 92));
+                    }
+                } else if !rep.planned_writes.is_empty() {
+                    println!("\nPlanned writes (none modified yet):");
+                    for pw in &rep.planned_writes {
+                        println!("  - {}", format_display_key(pw, 92));
+                    }
+                }
+                if let Some(ref ag) = rep.applied_agent_setup {
+                    println!("wired agent harnesses: {}", &format!("[{}]", ag.written_paths.join(", ")));
+                }
+                if let Some(ref doc) = rep.doctor_report {
+                    println!(
+                        "doctor: {} ok, {} warn, {} fail (healthy={})",
+                        doc.ok_count, doc.warn_count, doc.fail_count, doc.healthy
+                    );
+                }
+                if !rep.next_steps.is_empty() {
+                    println!("\nNext steps:");
+                    for (idx, step) in rep.next_steps.iter().enumerate() {
+                        let tag = if step.mutates { "mutates" } else { "read-only" };
+                        let prefix = format!("  {}. [{tag}] ", idx + 1);
+                        println!("{}{}", prefix, step.command);
+                        println!("     {}", step.reason);
+                    }
+                }
+                if rep.show_telemetry_notice {
+                    println!("\n{}", rep.telemetry_disclosure);
+                }
             }
             hook.skip_ping_this_run = true;
             Ok(0)
@@ -1954,14 +3607,32 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
+                let clean_cfg_path = error::escape_path_controls(&rep.config_path);
+                let full_hdr = format!(
                     "doctor {} ({}): {} ok, {} warn, {} fail",
-                    rep.drive, rep.config_path, rep.ok_count, rep.warn_count, rep.fail_count
+                    rep.drive, clean_cfg_path, rep.ok_count, rep.warn_count, rep.fail_count
                 );
+                if full_hdr.len() <= 96 {
+                    println!("{full_hdr}");
+                } else {
+                    let doc_hdr = format!(
+                        "doctor {}: {} ok, {} warn, {} fail",
+                        rep.drive, rep.ok_count, rep.warn_count, rep.fail_count
+                    );
+                    println!("{}", doc_hdr);
+                    println!("  config: {}", format_display_key(&clean_cfg_path, 86));
+                }
                 for c in &rep.checks {
-                    println!("  [{:<4}] {:<16} {}", c.status.to_ascii_uppercase(), c.name, c.detail);
+                    let prefix =
+                        format!("  [{:<4}] {:<16} ", c.status.to_ascii_uppercase(), c.name);
+                    println!("{}{}", prefix, c.detail);
                     if let Some(ref fx) = c.fix {
-                        println!("         fix: {fx}");
+                        let safe_fx = fx
+                            .split_whitespace()
+                            .map(|tok| format_display_key(tok, 82))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        println!("         fix: {}", safe_fx);
                     }
                 }
             }
@@ -1978,26 +3649,28 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 let hlist: Vec<String> = harnesses
                     .split(',')
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
                     .collect();
+                if hlist.is_empty() || hlist.iter().any(|h| h.is_empty()) {
+                    return Err(error::SwapError::invalid_arg(
+                        "--harnesses must not be empty; pass `auto` or a comma-separated list of: agents, claude, cursor, copilot, skill, gitignore",
+                    ));
+                }
                 let rep = onboard::run_agent_setup(&root, &cfg, &hlist, *write, *force)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else if *write {
-                    println!(
-                        "agent setup {}: updated [{}]",
-                        rep.drive,
-                        rep.written_paths.join(", ")
-                    );
+                    let line = format!("updated [{}]", rep.written_paths.join(", "));
+                    let prefix = format!("agent setup {}: ", rep.drive);
+                    println!("{}{}", prefix, line);
                 } else {
-                    println!(
-                        "agent setup DRY-RUN {} (detected=[{}], targets=[{}]):\n\n{}\n---\n{}",
+                    let hdr = format!(
+                        "agent setup DRY-RUN {} (detected=[{}], targets=[{}]):",
                         rep.drive,
                         rep.detected_harnesses.join(", "),
                         rep.targets.join(", "),
-                        rep.agents_md_snippet,
-                        rep.skill_md
                     );
+                    println!("{}", hdr);
+                    println!("\n{}\n---\n{}", rep.agents_md_snippet, rep.skill_md);
                 }
                 Ok(0)
             }
@@ -2007,7 +3680,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "mode": format!("{mode:?}").to_ascii_lowercase(),
+                            "mode": mode.as_str(),
                             "prompt": prompt,
                         }))?
                     );
@@ -2025,12 +3698,31 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             check_faststart,
             ignore_stub_globs,
             warn_relocated,
+            from_stdin,
+            null_delim,
         } => {
+            let Some(eff_paths) = resolve_targets_with_stdin(paths, *from_stdin, *null_delim)? else {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "stubs_checked": 0,
+                            "stubs_ok": 0,
+                            "stubs_bad": [],
+                            "stubs_relocated": [],
+                            "note": "stdin provided zero target paths; nothing to verify",
+                        }))?
+                    );
+                } else {
+                    println!("verify: 0 target paths from stdin (no-op)");
+                }
+                return Ok(0);
+            };
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             let rep = engine::run_verify(
                 &root,
                 &cfg,
-                paths,
+                &eff_paths,
                 *remote,
                 *deep,
                 *check_faststart,
@@ -2038,30 +3730,43 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 *warn_relocated,
             )
             .await?;
+            if let Some(why) = engine::forged_stub_refusal(&rep) {
+                return Err(error::SwapError::refused(why));
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!(
-                    "verify {}: stubs={}/{} ok ({} bad, {} relocated, {} ignored)  mp4_faststart={}/{} ({} moov-at-end)  ({:.1} ms)",
+                let ver_hdr = format!(
+                    "verify {}: stubs={}/{} ok ({} bad, {} relocated, {} ignored)",
                     rep.drive,
                     rep.stubs_ok,
                     rep.stubs_checked,
                     rep.stubs_bad.len(),
                     rep.stubs_relocated.len(),
                     rep.stubs_ignored,
+                );
+                println!("{}", ver_hdr);
+                println!(
+                    "  mp4_faststart={}/{} ({} moov-at-end)  ({:.1} ms)",
                     rep.mp4_faststart,
                     rep.mp4_checked,
                     rep.mp4_moov_at_end,
                     rep.elapsed_ms
                 );
                 for b in rep.stubs_bad.iter().take(20) {
-                    println!("  BAD STUB  {}: {}", b.path, b.why);
+                    let line = format!("{}: {}", format_display_key(&b.path, 60), b.why);
+                    println!("  BAD STUB  {}", line);
                 }
                 for r in rep.stubs_relocated.iter().take(20) {
-                    println!("  RELOCATED {}: {}", r.path, r.why);
+                    let line = format!("{}: {}", format_display_key(&r.path, 60), r.why);
+                    println!("  RELOCATED {}", line);
                 }
                 for m in &rep.mp4_moov_at_end_sample {
-                    println!("  MOOV_END  {:>10}  {}", ByteSize::format_binary(m.bytes), m.path);
+                    println!(
+                        "  MOOV_END  {:>10}  {}",
+                        ByteSize::format_binary(m.bytes),
+                        format_display_key(&m.path, 72)
+                    );
                 }
             }
             Ok(if rep.stubs_bad.is_empty() { 0 } else { 1 })
@@ -2078,18 +3783,48 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     ttl_hours,
                     holder,
                 } => {
-                    if *ttl_hours <= 0.0 {
-                        return Err(error::SwapError::refused("--ttl-hours must be > 0"));
+                    if id.trim().is_empty()
+                        || id.chars().any(apfs::is_unsafe_control_or_bidi)
+                        || reason.chars().any(apfs::is_unsafe_control_or_bidi)
+                        || holder
+                            .as_deref()
+                            .is_some_and(|h| h.chars().any(apfs::is_unsafe_control_or_bidi))
+                    {
+                        return Err(error::SwapError::invalid_arg(
+                            "pin id, reason, and holder must not contain control characters or bidi overrides",
+                        ));
                     }
-                    let Some((norm, abs)) = apfs::safe_rel_path(&root, path) else {
+                    if !ttl_hours.is_finite()
+                        || *ttl_hours <= 0.0
+                        || *ttl_hours > MAX_PIN_TTL_HOURS
+                    {
+                        return Err(error::SwapError::invalid_arg(format!(
+                            "--ttl-hours must be finite and between (0, {}]",
+                            MAX_PIN_TTL_HOURS
+                        )));
+                    }
+                    let clean_pin_path = path.trim_end_matches('/');
+                    let Some((norm, abs)) = apfs::safe_rel_path(&root, clean_pin_path) else {
                         return Err(error::SwapError::refused("pin path must be inside drive root with no symlinks"));
                     };
                     if !abs.exists() {
-                        return Err(error::SwapError::refused(format!("path does not exist: {norm}")));
+                        return Err(error::SwapError::missing(format!(
+                            "no file or directory at {norm}"
+                        )));
                     }
                     let bytes = path_private_size(&abs, cfg.scan.tiny_file_delayed_alloc_bytes.as_u64());
                     let now = Utc::now();
-                    let exp = now + ChronoDuration::seconds((*ttl_hours * 3600.0).round() as i64);
+                    let secs = (*ttl_hours * 3600.0).round() as i64;
+                    if secs < 1 {
+                        return Err(error::SwapError::invalid_arg(
+                            "--ttl-hours is too small; minimum duration is 1 second",
+                        ));
+                    }
+                    let exp = now
+                        .checked_add_signed(ChronoDuration::seconds(secs))
+                        .ok_or_else(|| {
+                            error::SwapError::invalid_arg("--ttl-hours overflows timestamp range")
+                        })?;
                     let pin = db::PinRecord {
                         id: id.clone(),
                         path: norm,
@@ -2103,13 +3838,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&pin)?);
                     } else {
-                        println!(
+                        let line = format!(
                             "pinned {} ({}, {}) until {}",
                             pin.id,
-                            pin.path,
+                            format_display_key(&pin.path, 52),
                             ByteSize::format_binary(pin.bytes),
                             pin.expires_at
                         );
+                        println!("{}", line);
                     }
                 }
                 PinAction::List { all } => {
@@ -2120,24 +3856,60 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         println!("no pins");
                     } else {
                         for p in &pins {
-                            println!(
-                                "{:<20} {:>10}  until {}  {}  ({})",
-                                p.id,
+                            let pid = error::escape_path_controls(&p.id);
+                            let ppath = error::escape_path_controls(&p.path);
+                            let preason = error::escape_path_controls(&p.reason);
+                            let head = format!(
+                                "{:<20} {:>10}  until {}",
+                                pid,
                                 ByteSize::format_binary(p.bytes),
-                                p.expires_at,
-                                p.path,
-                                p.reason
+                                p.expires_at
                             );
+                            let full = format!("{head}  {}  ({})", ppath, preason);
+                            if full.chars().count() <= 96 {
+                                println!("{full}");
+                            } else {
+                                println!("{head}");
+                                let detail =
+                                    format!("{} ({})", format_display_key(&ppath, 72), preason);
+                                println!("  {}", detail);
+                            }
                         }
                     }
                 }
                 PinAction::Rm { id } => {
                     let ok = db.pin_rm(id)?;
-                    println!("{}", if ok { format!("unpinned {id}") } else { format!("pin {id} not found") });
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "id": id,
+                                "removed": ok,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            if ok {
+                                format!("unpinned {id}")
+                            } else {
+                                format!("pin {id} not found")
+                            }
+                        );
+                    }
                 }
                 PinAction::Gc => {
                     let n = db.pin_gc(&stub::now_iso())?;
-                    println!("removed {n} expired pin(s)");
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "removed_expired_pins": n,
+                            }))?
+                        );
+                    } else {
+                        println!("removed {n} expired pin(s)");
+                    }
                 }
             }
             Ok(0)
@@ -2147,9 +3919,10 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             let _write_lock = if *execute {
                 if cfg.is_stop_present(&root) {
-                    return Err(error::SwapError::refused(
-                        "STOP is set; reconcile refused",
-                    ));
+                    return Err(error::SwapError::stopped(format!(
+                        "STOP file is present at {}; reconcile refused",
+                        cfg.stop_file_display()
+                    )));
                 }
                 Some(engine::acquire_write_lease(&root, &cfg, "reconcile", "*")?)
             } else {
@@ -2183,7 +3956,20 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&st)?);
                     } else {
-                        println!("started mount at {} (pid={:?}, ro={})", st.mount_dir, st.pid, st.read_only);
+                        let pid_str = st
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        let line = format!(
+                            "started mount at {} (pid={pid_str}, ro={})",
+                            st.mount_dir, st.read_only
+                        );
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!("started mount (pid={pid_str}, ro={}):", st.read_only);
+                            println!("  mount_dir: {}", format_display_key(&st.mount_dir, 83));
+                        }
                     }
                     Ok(0)
                 }
@@ -2192,7 +3978,13 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&st)?);
                     } else {
-                        println!("stopped mount at {}", st.mount_dir);
+                        let line = format!("stopped mount at {}", st.mount_dir);
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!("stopped mount:");
+                            println!("  mount_dir: {}", format_display_key(&st.mount_dir, 83));
+                        }
                     }
                     Ok(0)
                 }
@@ -2201,24 +3993,52 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&st)?);
                     } else if st.mounted {
-                        println!(
-                            "mounted at {} (engine={}, pid={:?}, ro={}, STOP={})",
-                            st.mount_dir, st.engine, st.pid, st.read_only, st.stop_present
+                        let pid_str = st
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        let line = format!(
+                            "mounted at {} (engine={}, pid={pid_str}, ro={}, STOP={})",
+                            st.mount_dir, st.engine, st.read_only, st.stop_present
                         );
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!(
+                                "mounted (engine={}, pid={pid_str}, ro={}, STOP={}):",
+                                st.engine, st.read_only, st.stop_present
+                            );
+                            println!("  mount_dir: {}", format_display_key(&st.mount_dir, 83));
+                        }
                     } else {
-                        println!("not mounted at {}", st.mount_dir);
+                        let line = format!("not mounted at {}", st.mount_dir);
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!("not mounted:");
+                            println!("  mount_dir: {}", format_display_key(&st.mount_dir, 83));
+                        }
                     }
                     Ok(if st.mounted { 0 } else { 1 })
                 }
                 MountAction::CheckStop => {
                     let stopped = mount::check_stop(&root, &cfg)?;
-                    if stopped {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "drive": cfg.drive.name,
+                                "stop_present": stopped,
+                                "status": if stopped { "stopped" } else { "clear" },
+                                "exit_code": if stopped { 2 } else { 0 },
+                            }))?
+                        );
+                    } else if stopped {
                         println!("STOP present; mount stopped/refused");
-                        Ok(1)
                     } else {
                         println!("STOP absent");
-                        Ok(0)
                     }
+                    Ok(if stopped { 2 } else { 0 })
                 }
                 MountAction::WatchStop => {
                     mount::watch_stop_loop(&root, &cfg)?;
@@ -2241,7 +4061,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             }) = action
             {
                 let (cfg, can, root) = load_cfg_hook(cli, hook)?;
-                let sz = ByteSize::from_str(tune_size)?.as_u64();
+                let sz = parse_byte_size_arg("--size", tune_size)?.as_u64();
                 let rep =
                     tuner::run_bench_tune(&root, &cfg, &can, sz, *apply, *write_config).await?;
                 if cli.json {
@@ -2325,13 +4145,35 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 tools,
                 bins_dir,
                 html,
+                force,
             }) = action
             {
+                if let Some(ref html_path) = html {
+                    check_global_output_path_guard(cli, html_path, &[], "compare --html")?;
+                    ops::check_output_file_writable(html_path, *force, "compare --html", None)?;
+                }
+                if *rounds == 0 {
+                    return Err(error::SwapError::invalid_arg("--rounds must be >= 1"));
+                }
+                if *small_count == 0 {
+                    return Err(error::SwapError::invalid_arg("--small-count must be >= 1"));
+                }
+                if *small_kib == 0 {
+                    return Err(error::SwapError::invalid_arg("--small-kib must be >= 1"));
+                }
+                if *big_mib == 0 {
+                    return Err(error::SwapError::invalid_arg("--big-mib must be >= 1"));
+                }
                 let tlist: Vec<String> = tools
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                if tlist.is_empty() {
+                    return Err(error::SwapError::invalid_arg(
+                        "--tools must not be empty; pass `auto` or a comma-separated list of: swapdrive, swapdrive-mirror, rclone, s5cmd, restic, rustic",
+                    ));
+                }
                 let rep = compare::run_compare(compare::CompareOptions {
                     rounds: *rounds,
                     small_count: *small_count,
@@ -2340,6 +4182,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     tools: tlist,
                     bins_dir: bins_dir.clone(),
                     html_out: html.clone(),
+                    force: *force,
                 })
                 .await?;
                 if cli.json {
@@ -2350,7 +4193,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 let total_errs: usize = rep.tools.values().map(|t| t.errors).sum();
                 return Ok(if total_errs == 0 { 0 } else { 1 });
             }
-            let sz = ByteSize::from_str(size)?.as_u64();
+            let sz = parse_byte_size_arg("--size", size)?.as_u64();
             let loaded = load_cfg_hook(cli, hook).ok();
             let (cfg_ref, root_ref) = match &loaded {
                 Some((c, _, r)) => (Some(c), Some(r.as_path())),
@@ -2362,8 +4205,8 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             } else {
                 println!("bench (drive={}, suite={}, read-only passive):", rep.drive, rep.suite);
                 if let Some(ref s) = rep.scan {
-                    println!(
-                        "  scan:     {:.2} ms  ({} files, {:.0} files/s, {} threads, private={}, stubs={}, pruned_mounts={})",
+                    let line = format!(
+                        "{:.2} ms ({} files, {:.0} files/s, {} threads, private={}, stubs={}, pruned_mounts={})",
                         s.rust_elapsed_ms,
                         s.files,
                         s.files_per_sec,
@@ -2372,13 +4215,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         s.stubs,
                         s.mount_boundaries_pruned
                     );
+                    println!("  scan:     {}", line);
                     if let (Some(pm), Some(sp)) = (s.python_elapsed_ms, s.speedup_vs_python) {
                         println!("  vs py:    {pm:.2} ms  ({sp:.2}x faster in Rust)");
                     }
                 }
                 if let Some(ref h) = rep.hash {
-                    println!(
-                        "  hash:     {}  SHA-256={:.1} MiB/s ({:.1} ms)  BLAKE3-rayon={:.1} MiB/s ({:.1} ms, {:.2}x)",
+                    let line = format!(
+                        "{}  SHA-256={:.1} MiB/s ({:.1} ms)  BLAKE3-rayon={:.1} MiB/s ({:.1} ms, {:.2}x)",
                         ByteSize::format_binary(h.size_bytes),
                         h.sha256_mib_per_sec,
                         h.sha256_ms,
@@ -2386,29 +4230,43 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         h.blake3_rayon_ms,
                         h.blake3_speedup
                     );
+                    println!("  hash:     {}", line);
                 }
                 if let Some(ref io_r) = rep.local_io {
+                    let clone_str = match io_r.apfs_clone_zero_private_ok {
+                        Some(true) => "ok",
+                        Some(false) => "fail",
+                        None => "n/a",
+                    };
                     println!(
-                        "  local-io: {} files ({})  push+evict={:.1} MiB/s ({:.1} ms)  pull+sha={:.1} MiB/s ({:.1} ms)  wal_rb={} wal_cm={} apfs_clone={:?}",
+                        "  local-io: {} files ({})  push+evict={:.1} MiB/s ({:.1} ms)",
                         io_r.files,
                         ByteSize::format_binary(io_r.total_bytes),
                         io_r.push_evict_mib_per_sec,
                         io_r.push_evict_ms,
+                    );
+                    println!(
+                        "            pull+sha={:.1} MiB/s ({:.1} ms)  wal_rb={} wal_cm={} apfs_clone={clone_str}",
                         io_r.pull_verify_mib_per_sec,
                         io_r.pull_verify_ms,
                         io_r.wal_rollback_ok,
                         io_r.wal_commit_ok,
-                        io_r.apfs_clone_zero_private_ok
                     );
                 }
                 if let Some(ref rm) = rep.remote {
+                    let head_str = rm
+                        .head_ms
+                        .map(|ms| format!("{ms:.1} ms"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let range_str = rm
+                        .range_64k_ms
+                        .map(|ms| format!("{ms:.1} ms"))
+                        .unwrap_or_else(|| "n/a".to_string());
                     println!(
-                        "  remote:   list={:.1} ms ({} objs, {})  head={:?} ms  range64k={:?} ms",
+                        "  remote:   list={:.1} ms ({} objs, {})  head={head_str}  range64k={range_str}",
                         rm.list_ms,
                         rm.objects,
                         ByteSize::format_binary(rm.total_bytes),
-                        rm.head_ms,
-                        rm.range_64k_ms
                     );
                 }
             }
@@ -2453,7 +4311,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             _ => String::new(),
                         };
                         println!(
-                            "connected Google Drive profile {:?} ({}){} -> {}",
+                            "connected Google Drive profile {} ({}){} -> {}",
                             summary.profile,
                             summary.account_email.as_deref().unwrap_or("account"),
                             quota_str,
@@ -2481,9 +4339,9 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             }))?
                         );
                     } else if removed {
-                        println!("removed Google Drive profile {resolved:?}");
+                        println!("removed Google Drive profile {resolved}");
                     } else {
-                        println!("Google Drive profile {resolved:?} was not logged in");
+                        println!("Google Drive profile {resolved} was not logged in");
                     }
                     Ok(0)
                 }
@@ -2506,7 +4364,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&profiles)?);
                 } else if profiles.is_empty() {
-                    println!("no Google Drive profiles logged in. Run `swapdrive auth add gdrive`");
+                    println!("no Google Drive profiles logged in. Run `swapdrive auth login gdrive`");
                 } else {
                     let mut total_free = 0u64;
                     let mut total_limit = 0u64;
@@ -2643,7 +4501,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                                     ),
                                     _ => String::new(),
                                 };
-                                println!(
+                                let line = format!(
                                     "gdrive available=true profile={} account={}{} 24h_headroom={} scope={}",
                                     prof,
                                     row["account_email"].as_str().unwrap_or("unknown"),
@@ -2653,16 +4511,21 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                                     ),
                                     row["scope"].as_str().unwrap_or("")
                                 );
+                                println!("{}", line);
                             } else {
-                                println!(
-                                    "gdrive available=false profile={} ({})",
-                                    prof,
-                                    row["note"].as_str().unwrap_or("unavailable")
-                                );
+                                let base = format!("gdrive available=false profile={prof}");
+                                let note = row["note"].as_str().unwrap_or("unavailable");
+                                let combined = format!("{base} ({note})");
+                                if combined.len() <= 96 {
+                                    println!("{combined}");
+                                } else {
+                                    println!("{base}");
+                                    println!("  note: {}", note);
+                                }
                             }
                         }
                     }
-                    return Ok(if all_ok { 0 } else { 2 });
+                    return Ok(if all_ok { 0 } else { 3 });
                 }
                 let ro = auth::check_auth("ro", &cfg.auth.ro, cfg.backend.endpoint.as_deref());
                 let rw = auth::check_auth("rw", &cfg.auth.rw, cfg.backend.endpoint.as_deref());
@@ -2673,38 +4536,49 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     );
                 } else {
                     for c in [&ro, &rw] {
-                        println!(
-                            "{:<3} available={:<5} source={} resolved={}{}",
+                        let base = format!(
+                            "{:<3} available={:<5} source={} resolved={}",
                             c.role,
                             c.available,
                             c.configured_source,
                             c.resolved_from.as_deref().unwrap_or("-"),
-                            c.note
-                                .as_deref()
-                                .map(|n| format!(" ({n})"))
-                                .unwrap_or_default()
                         );
+                        if let Some(ref n) = c.note {
+                            let combined = format!("{base} ({n})");
+                            if combined.len() <= 96 {
+                                println!("{combined}");
+                            } else {
+                                println!("{}", base);
+                                println!("    note: {}", n);
+                            }
+                        } else {
+                            println!("{}", base);
+                        }
                     }
                 }
-                Ok(if ro.available { 0 } else { 2 })
+                Ok(if ro.available { 0 } else { 3 })
             }
             AuthAction::SetKeychain { role } => {
                 let (cfg, _, _) = load_cfg_hook(cli, hook)?;
-                let spec = match role.as_str() {
-                    "ro" => &cfg.auth.ro,
-                    "rw" => &cfg.auth.rw,
-                    _ => return Err(error::SwapError::refused("--role must be \"ro\" or \"rw\"")),
+                let role_str = role.as_str();
+                let spec = match role {
+                    AuthRole::Ro => &cfg.auth.ro,
+                    AuthRole::Rw => &cfg.auth.rw,
                 };
                 let pfx = spec
                     .keychain_prefix
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        error::SwapError::refused("keychain_prefix is not set for that role")
+                        error::SwapError::config(format!(
+                            "keychain_prefix is not set for [auth.{role_str}] in swapdrive.toml"
+                        ))
                     })?;
-                eprintln!(
-                    "Enter 3 lines on stdin: ACCESS_KEY_ID, SECRET_ACCESS_KEY, ENDPOINT (https://...)"
-                );
+                if !cli.json {
+                    eprintln!(
+                        "Enter 3 lines on stdin: ACCESS_KEY_ID, SECRET_ACCESS_KEY, ENDPOINT (https://...)"
+                    );
+                }
                 let mut lines = io::stdin().lock().lines();
                 let ak = lines
                     .next()
@@ -2731,7 +4605,19 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 auth::keychain_set(&format!("{pfx}-access-key-id"), &ak)?;
                 auth::keychain_set(&format!("{pfx}-secret-access-key"), &sk)?;
                 auth::keychain_set(&format!("{pfx}-endpoint"), &ep)?;
-                println!("stored 3 items in macOS Keychain under {pfx}-*");
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "stored": true,
+                            "role": role_str,
+                            "keychain_prefix": pfx,
+                            "items": 3,
+                        }))?
+                    );
+                } else {
+                    println!("stored 3 items in macOS Keychain under {pfx}-*");
+                }
                 Ok(0)
             }
         },
@@ -2741,11 +4627,45 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 let (cfg, can, _) = load_cfg_hook(cli, hook)?;
                 let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("swapdrive"));
                 let fmt = format.to_ascii_lowercase();
+                if !matches!(fmt.as_str(), "auto" | "launchd" | "systemd") {
+                    return Err(error::SwapError::invalid_arg(format!(
+                        "invalid --format \"{format}\"; expected auto, launchd, or systemd"
+                    )));
+                }
                 if fmt == "systemd" || (fmt == "auto" && cfg!(target_os = "linux")) {
                     let (svc, tmr) = onboard::render_systemd_units(&cfg, &can, &bin);
-                    println!("# {}.service\n{}\n# {}.timer\n{}", cfg.schedule.launchd_label, svc, cfg.schedule.launchd_label, tmr);
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "platform": "systemd",
+                                "drive": cfg.drive.name,
+                                "label": cfg.schedule.launchd_label,
+                                "service": svc,
+                                "timer": tmr,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "# {}.service\n{}\n# {}.timer\n{}",
+                            cfg.schedule.launchd_label, svc, cfg.schedule.launchd_label, tmr
+                        );
+                    }
                 } else {
-                    print!("{}", engine::render_launchd_plist(&cfg, &can, &bin));
+                    let plist = engine::render_launchd_plist(&cfg, &can, &bin);
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "platform": "launchd",
+                                "drive": cfg.drive.name,
+                                "label": cfg.schedule.launchd_label,
+                                "content": plist,
+                            }))?
+                        );
+                    } else {
+                        print!("{plist}");
+                    }
                 }
                 Ok(0)
             }
@@ -2779,10 +4699,11 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
-                    println!(
+                    let line = format!(
                         "schedule {} ({}): installed={} loaded={} ({})",
                         st.drive, st.platform, st.installed, st.loaded, st.detail
                     );
+                    println!("{}", line);
                 }
                 Ok(0)
             }
@@ -2798,6 +4719,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 limit,
                 index_only,
                 zstd: zstd_flag,
+                force,
             } => {
                 let (cfg, _, root) = load_cfg_hook(cli, hook)?;
                 catalog::ensure_catalog_hydrated(&root, &cfg).await?;
@@ -2815,6 +4737,33 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("zst"))
                         .unwrap_or(false);
+                if want_zstd && output.is_none() {
+                    if cli.json {
+                        return Err(error::SwapError::invalid_arg(
+                            "cannot combine --zstd with --json without --output <path.json.zst>",
+                        ));
+                    }
+                    use std::io::IsTerminal;
+                    if io::stdout().is_terminal() {
+                        return Err(error::SwapError::invalid_arg(
+                            "refusing to write raw binary --zstd stream to a terminal; pass -o <path.json.zst> or pipe stdout",
+                        ));
+                    }
+                }
+                if let Some(out_p) = output {
+                    if ops::is_protected_output_path(&root, &cfg, out_p) {
+                        return Err(error::SwapError::refused(format!(
+                            "refusing manifest export --output on protected control/metadata path: {}",
+                            out_p.display()
+                        )));
+                    }
+                    ops::check_output_file_writable(
+                        out_p,
+                        *force,
+                        "manifest export --output",
+                        Some(&cfg.drive.stub_suffix),
+                    )?;
+                }
                 if *format == engine::ManifestFormat::Standard {
                     let doc = archive::export_manifest_standard_doc(&root, &cfg, &opts)?;
                     let mut bytes = serde_json::to_vec_pretty(&doc)?;
@@ -2841,13 +4790,27 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                                 }))?
                             );
                         } else {
-                            println!(
-                                "wrote manifest to {} ({}, compressed={}, manifest_sha256={})",
+                            let one = format!(
+                                "wrote manifest to {} ({}, compressed={}, sha256={})",
                                 out_p.display(),
                                 ByteSize::format_binary(out_bytes.len() as u64),
                                 want_zstd,
                                 &doc.manifest_sha256[..12.min(doc.manifest_sha256.len())]
                             );
+                            if one.len() <= 96 {
+                                println!("{one}");
+                            } else {
+                                println!(
+                                    "wrote manifest ({}, compressed={}, sha256={})",
+                                    ByteSize::format_binary(out_bytes.len() as u64),
+                                    want_zstd,
+                                    &doc.manifest_sha256[..12.min(doc.manifest_sha256.len())]
+                                );
+                                println!(
+                                    "  path: {}",
+                                    format_display_key(&out_p.display().to_string(), 88)
+                                );
+                            }
                         }
                     } else {
                         use std::io::Write;
@@ -2872,7 +4835,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "written": out_p.display().to_string(),
-                                "format": format!("{format:?}").to_ascii_lowercase(),
+                                "format": format.as_str(),
                                 "compressed": want_zstd,
                                 "bytes": out_bytes.len(),
                                 "manifest_sha256": val.get("manifest_sha256"),
@@ -2880,16 +4843,30 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             }))?
                         );
                     } else {
-                        println!(
-                            "wrote manifest to {} ({}, compressed={}, manifest_sha256={})",
+                        let sha_short = val
+                            .get("manifest_sha256")
+                            .and_then(|v| v.as_str())
+                            .map(|s| &s[..12.min(s.len())])
+                            .unwrap_or("n/a");
+                        let one = format!(
+                            "wrote manifest to {} ({}, compressed={}, sha256={sha_short})",
                             out_p.display(),
                             ByteSize::format_binary(out_bytes.len() as u64),
                             want_zstd,
-                            val.get("manifest_sha256")
-                                .and_then(|v| v.as_str())
-                                .map(|s| &s[..12.min(s.len())])
-                                .unwrap_or("n/a")
                         );
+                        if one.len() <= 96 {
+                            println!("{one}");
+                        } else {
+                            println!(
+                                "wrote manifest ({}, compressed={}, sha256={sha_short})",
+                                ByteSize::format_binary(out_bytes.len() as u64),
+                                want_zstd,
+                            );
+                            println!(
+                                "  path: {}",
+                                format_display_key(&out_p.display().to_string(), 88)
+                            );
+                        }
                     }
                 } else {
                     use std::io::Write;
@@ -2927,7 +4904,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&doc)?);
                 } else {
-                    println!(
+                    let mv_hdr = format!(
                         "manifest view {}: {}/{} entries  manifest_sha256={}{}",
                         doc.drive,
                         doc.count,
@@ -2938,20 +4915,38 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             .map(|c| format!("  next_cursor={c}"))
                             .unwrap_or_default(),
                     );
+                    println!("{}", mv_hdr);
                     for e in &doc.entries {
                         let sc = e
                             .storage_class
                             .as_deref()
                             .map(|s| format!("  class={s}"))
                             .unwrap_or_default();
-                        println!(
+                        let sha_short = &e.sha256[..12.min(e.sha256.len())];
+                        let line = format!(
                             "{:>10}  {}  sha={}  key={}{}",
                             ByteSize::format_binary(e.bytes),
                             e.path,
-                            &e.sha256[..12.min(e.sha256.len())],
+                            sha_short,
                             e.key,
                             sc
                         );
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!(
+                                "{:>10}  {}",
+                                ByteSize::format_binary(e.bytes),
+                                format_display_key(&e.path, 84)
+                            );
+                            let meta = format!(
+                                "sha={}  key={}{}",
+                                sha_short,
+                                format_display_key(&e.key, 60),
+                                sc
+                            );
+                            println!("            {}", meta);
+                        }
                     }
                 }
                 Ok(0)
@@ -2976,17 +4971,19 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     println!(
-                        "manifest verify {}: valid={} entries={} manifest_sha256={} remote_checked={} remote_ok={} issues={}",
-                        rep.source,
+                        "manifest verify: valid={} entries={} sha256={} issues={}",
                         rep.valid,
                         rep.entry_count,
                         &rep.manifest_sha256[..12.min(rep.manifest_sha256.len())],
-                        rep.remote_checked,
-                        rep.remote_ok,
                         rep.issues.len(),
                     );
+                    println!(
+                        "  remote: checked={} ok={}",
+                        rep.remote_checked, rep.remote_ok,
+                    );
+                    println!("  source: {}", format_display_key(&rep.source, 86));
                     for issue in &rep.issues {
-                        println!("  ISSUE: {issue}");
+                        println!("  ISSUE: {}", issue);
                     }
                 }
                 Ok(if rep.valid { 0 } else { 1 })
@@ -3017,8 +5014,8 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
-                    println!(
-                        "manifest diff {}..{}: identical={} +{} ~{} -{} (showing {}/{})  diff_sha256={}{}",
+                    let md_hdr = format!(
+                        "manifest diff {}..{}: identical={} +{} ~{} -{} (showing {}/{})",
                         &rep.old_manifest_sha256[..12.min(rep.old_manifest_sha256.len())],
                         &rep.new_manifest_sha256[..12.min(rep.new_manifest_sha256.len())],
                         rep.identical,
@@ -3027,12 +5024,17 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         rep.removed_count,
                         rep.count,
                         rep.total_changes,
+                    );
+                    println!("{}", md_hdr);
+                    let meta_line = format!(
+                        "diff_sha256={}{}",
                         &rep.diff_sha256[..12.min(rep.diff_sha256.len())],
                         rep.next_cursor
                             .as_deref()
                             .map(|c| format!("  next_cursor={c}"))
                             .unwrap_or_default(),
                     );
+                    println!("  {}", meta_line);
                     for c in &rep.changes {
                         let tag = match c.kind.as_str() {
                             "added" => "+",
@@ -3045,12 +5047,21 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             .as_deref()
                             .or(c.old_sha256.as_deref())
                             .unwrap_or("-");
-                        println!(
-                            "  {tag} {:>10}  {}  sha={}",
+                        let sha_s = &sha[..12.min(sha.len())];
+                        let row = format!(
+                            "  {tag} {:>10}  {}  sha={sha_s}",
                             ByteSize::format_binary(bytes),
-                            c.path,
-                            &sha[..12.min(sha.len())]
+                            c.path
                         );
+                        if row.len() <= 96 {
+                            println!("{row}");
+                        } else {
+                            println!(
+                                "  {tag} {:>10}  {}  sha={sha_s}",
+                                ByteSize::format_binary(bytes),
+                                format_display_key(&c.path, 60)
+                            );
+                        }
                     }
                 }
                 Ok(0)
@@ -3080,13 +5091,17 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 } else {
-                    println!(
-                        "{} archive put {}: {} ({}) -> {}  class={}  policy={}  existed={}  indexed={}  sha={}  ({:.1} ms)",
+                    let hdr = format!(
+                        "{} archive put {}: {} ({}) -> {}",
                         if rec.execute { "[EXECUTE]" } else { "[DRY-RUN]" },
                         rec.drive,
                         rec.logical_path,
                         ByteSize::format_binary(rec.bytes),
                         rec.key,
+                    );
+                    println!("{}", hdr);
+                    let details = format!(
+                        "class={}  policy={}  existed={}  indexed={}  sha={}  ({:.1} ms)",
                         rec.storage_class,
                         rec.conflict_policy,
                         rec.already_existed,
@@ -3094,6 +5109,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         &rec.sha256[..12.min(rec.sha256.len())],
                         rec.elapsed_ms,
                     );
+                    println!("  {}", details);
                 }
                 Ok(0)
             }
@@ -3108,6 +5124,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 create_only,
                 execute,
                 no_index,
+                force,
             } => {
                 let (cfg, _, root) = load_cfg_hook(cli, hook)?;
                 let opts = archive::SqliteSnapshotOptions {
@@ -3120,13 +5137,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     create_only: *create_only,
                     execute: *execute,
                     no_index: *no_index,
+                    force: *force,
                 };
                 let rec = archive::archive_snapshot_sqlite(&root, &cfg, db, &opts).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 } else {
-                    println!(
-                        "{} archive snapshot-sqlite {}: raw={} stored={} compressed={} quick_check={} published={}{}{}",
+                    let line = format!(
+                        "{} archive snapshot-sqlite {}: raw={} stored={} compressed={} quick_check={} published={}",
                         if rec.execute { "[EXECUTE]" } else { "[DRY-RUN]" },
                         rec.drive,
                         ByteSize::format_binary(rec.raw_bytes),
@@ -3134,15 +5152,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         rec.compressed,
                         rec.quick_check_ok,
                         rec.published,
-                        rec.output_path
-                            .as_deref()
-                            .map(|p| format!("  out={p}"))
-                            .unwrap_or_default(),
-                        rec.key
-                            .as_deref()
-                            .map(|k| format!("  key={k}"))
-                            .unwrap_or_default(),
                     );
+                    println!("{}", line);
+                    if let Some(ref p) = rec.output_path {
+                        println!("  out: {p}");
+                    }
+                    if let Some(ref k) = rec.key {
+                        println!("  key: {k}");
+                    }
                 }
                 Ok(0)
             }
@@ -3155,14 +5172,18 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
-                    println!(
-                        "remote inventory {}: {} objects ({}, est=${:.4}/mo) under {}/{}  sha256={}  captured={}",
+                    let line1 = format!(
+                        "remote inventory {}: {} objects ({}, est=${:.4}/mo) under {}/{}",
                         rep.drive,
                         rep.object_count,
                         ByteSize::format_binary(rep.total_bytes),
                         rep.est_monthly_storage_usd,
                         rep.bucket,
                         rep.prefix,
+                    );
+                    println!("{}", line1);
+                    println!(
+                        "  sha256={}  captured={}",
                         &rep.inventory_sha256[..12.min(rep.inventory_sha256.len())],
                         rep.captured_at
                     );
@@ -3187,15 +5208,26 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             .as_deref()
                             .map(|c| format!("  class={c}"))
                             .unwrap_or_default();
-                        println!(
-                            "{:>10}  {}{}{}{}{}",
+                        let meta = format!("{lm}{et}{ver}{sc}");
+                        let line = format!(
+                            "{:>10}  {}{}",
                             ByteSize::format_binary(object.size),
                             object.key,
-                            lm,
-                            et,
-                            ver,
-                            sc
+                            meta
                         );
+                        if line.len() <= 96 {
+                            println!("{line}");
+                        } else {
+                            println!(
+                                "{:>10}  {}",
+                                ByteSize::format_binary(object.size),
+                                format_display_key(&object.key, 84)
+                            );
+                            let trimmed_meta = meta.trim();
+                            if !trimmed_meta.is_empty() {
+                                println!("            {}", trimmed_meta);
+                            }
+                        }
                     }
                 }
                 Ok(0)
@@ -3209,7 +5241,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
-                    println!(
+                    let cat_hdr = format!(
                         "catalog {}: state={}  schema=v{}  sqlite={}  wal={}  journal={}",
                         rep.drive,
                         rep.state,
@@ -3218,18 +5250,20 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         ByteSize::format_binary(rep.local_wal_bytes),
                         ByteSize::format_binary(rep.local_journal_bytes),
                     );
-                    println!(
-                        "  rows: objects={}  blobs={} (hot={})  mirrors={} (hot={})",
+                    println!("{}", cat_hdr);
+                    let rows_line = format!(
+                        "rows: objects={}  blobs={} (hot={})  mirrors={} (hot={})",
                         rep.objects, rep.blobs, rep.blobs_hot, rep.mirrors, rep.mirror_hot
                     );
+                    println!("  {}", rows_line);
                     if let Some(ref st) = rep.offloaded_stub {
                         println!(
-                            "  offloaded: key={}  compressed={}  raw={}  at={}",
-                            st.key,
+                            "  offloaded: compressed={}  raw={}  at={}",
                             ByteSize::format_binary(st.compressed_bytes),
                             ByteSize::format_binary(st.raw_bytes),
                             st.offloaded_at
                         );
+                        println!("  key: {}", format_display_key(&st.key, 88));
                     }
                 }
                 Ok(0)
@@ -3237,9 +5271,10 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             CatalogAction::Compact { execute } => {
                 let (cfg, _, root) = load_cfg_hook(cli, hook)?;
                 if *execute && cfg.is_stop_present(&root) {
-                    return Err(error::SwapError::refused(
-                        "STOP file is present; refusing catalog compact",
-                    ));
+                    return Err(error::SwapError::stopped(format!(
+                        "STOP file is present at {}; refusing catalog compact",
+                        cfg.stop_file_display()
+                    )));
                 }
                 let _lock = if *execute {
                     Some(engine::acquire_write_lease(
@@ -3257,22 +5292,27 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
-                    println!(
-                        "catalog compact {tag} {}: v{}->v{}  {} -> {} (saved {})  objects={}  blobs={} ({} pages)  mirrors={} ({} ct / {} mt trees)  ({:.1} ms)",
+                    let hdr = format!(
+                        "catalog compact {tag} {}: v{}->v{}  {} -> {} (saved {}) ({:.1} ms)",
                         cfg.drive.name,
                         rep.from_schema,
                         rep.to_schema,
                         ByteSize::format_binary(rep.before_bytes),
                         ByteSize::format_binary(rep.after_bytes),
                         ByteSize::format_binary(rep.saved_bytes),
+                        rep.elapsed_ms,
+                    );
+                    println!("{}", hdr);
+                    let detail = format!(
+                        "objects={}  blobs={} ({} pages)  mirrors={} ({} ct / {} mt trees)",
                         rep.objects,
                         rep.blobs,
                         rep.blob_pages,
                         rep.mirrors,
                         rep.unique_content_trees,
                         rep.unique_meta_trees,
-                        rep.elapsed_ms,
                     );
+                    println!("  {}", detail);
                 }
                 Ok(0)
             }
@@ -3283,15 +5323,16 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
-                    println!(
-                        "catalog offload {tag} {}: raw={}  zstd={}  stub={}  key={}  ({:.1} ms)",
+                    let hdr = format!(
+                        "catalog offload {tag} {}: raw={}  zstd={}  stub={}  ({:.1} ms)",
                         rep.drive,
                         ByteSize::format_binary(rep.raw_sqlite_bytes),
                         ByteSize::format_binary(rep.compressed_bytes),
                         ByteSize::format_binary(rep.local_stub_bytes),
-                        rep.remote_key,
                         rep.elapsed_ms,
                     );
+                    println!("{}", hdr);
+                    println!("  key: {}", format_display_key(&rep.remote_key, 88));
                 }
                 Ok(0)
             }
@@ -3302,14 +5343,17 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     let tag = if rep.execute { "EXECUTE" } else { "DRY-RUN" };
-                    println!(
-                        "catalog hydrate {tag} {}: already_local={}  restored={}  key={}  ({:.1} ms)",
+                    let hdr = format!(
+                        "catalog hydrate {tag} {}: already_local={}  restored={}  ({:.1} ms)",
                         rep.drive,
                         rep.already_local,
                         ByteSize::format_binary(rep.restored_bytes),
-                        rep.remote_key.as_deref().unwrap_or("-"),
                         rep.elapsed_ms,
                     );
+                    println!("{}", hdr);
+                    if let Some(ref k) = rep.remote_key {
+                        println!("  key: {}", format_display_key(k, 88));
+                    }
                 }
                 Ok(0)
             }
@@ -3319,24 +5363,36 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
             local: _,
             all,
             html,
+            force,
         } => {
             if *all {
+                if let Some(html_path) = html {
+                    check_global_output_path_guard(cli, html_path, &[], "insights --html")?;
+                    ops::check_output_file_writable(html_path, *force, "insights --html", None)?;
+                }
                 let t0 = std::time::Instant::now();
                 let reg = DriveRegistry::load()?;
                 let mut reports = Vec::new();
                 let mut skipped = Vec::new();
+                let mut loaded_drives: Vec<(PathBuf, SwapConfig)> = Vec::new();
                 for (name, raw_path) in &reg.drives {
                     let expanded = auth::expand_tilde(raw_path);
                     match SwapConfig::load_with_overrides(&expanded, &cli.overrides) {
                         Ok((cfg, can)) => {
                             let root = cfg.resolve_root(&can);
                             match insights::run_insights(&root, &cfg) {
-                                Ok(rep) => reports.push(rep),
-                                Err(e) => skipped.push(insights::SkippedDrive {
-                                    drive: name.clone(),
-                                    config_path: expanded.display().to_string(),
-                                    reason: error::redact_sensitive(&format!("{e:#}")),
-                                }),
+                                Ok(rep) => {
+                                    loaded_drives.push((root, cfg));
+                                    reports.push(rep);
+                                }
+                                Err(e) => {
+                                    loaded_drives.push((root, cfg));
+                                    skipped.push(insights::SkippedDrive {
+                                        drive: name.clone(),
+                                        config_path: expanded.display().to_string(),
+                                        reason: error::redact_sensitive(&format!("{e:#}")),
+                                    });
+                                }
                             }
                         }
                         Err(e) => skipped.push(insights::SkippedDrive {
@@ -3353,11 +5409,15 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 );
                 let mut written_html: Option<String> = None;
                 if let Some(html_path) = html {
+                    check_global_output_path_guard(
+                        cli,
+                        html_path,
+                        &loaded_drives,
+                        "insights --html",
+                    )?;
+                    ops::check_output_file_writable(html_path, *force, "insights --html", None)?;
                     let html_body = insights::render_all_insights_html(&agg);
-                    if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(html_path, html_body)?;
+                    apfs::write_file_atomic_nofollow(html_path, html_body.as_bytes())?;
                     written_html = Some(html_path.display().to_string());
                 }
                 if cli.json {
@@ -3374,28 +5434,30 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         agg.drives.len(),
                         agg.elapsed_ms
                     );
-                    println!(
-                        "  overall SSD saved: {}  (hot_private={}  clone_savings={} ({:.2}x)  offloaded={})",
+                    let overall_line = format!(
+                        "{} (hot_private={} clone_savings={} ({:.2}x) offloaded={})",
                         ByteSize::format_binary(saved),
                         ByteSize::format_binary(ov.local_private_bytes),
                         ByteSize::format_binary(ov.clone_savings_bytes),
                         ov.clone_savings_ratio,
                         ByteSize::format_binary(ov.offloaded_bytes),
                     );
-                    println!(
-                        "  traffic 30d: out={}  in={}  (7d: out={}  in={})  est_${:.4}/mo",
+                    println!("  overall SSD saved: {}", overall_line);
+                    let traffic_line = format!(
+                        "out={} in={} (7d: out={} in={}) est_${:.4}/mo",
                         ByteSize::format_binary(ov.traffic.uploaded_bytes_30d),
                         ByteSize::format_binary(ov.traffic.downloaded_bytes_30d),
                         ByteSize::format_binary(ov.traffic.uploaded_bytes_7d),
                         ByteSize::format_binary(ov.traffic.downloaded_bytes_7d),
                         ov.est_monthly_storage_usd,
                     );
+                    println!("  traffic 30d: {}", traffic_line);
                     if !agg.drives.is_empty() {
                         println!("  per-project breakdown:");
                         for d in &agg.drives {
                             let d_saved = d.offloaded_bytes.saturating_add(d.clone_savings_bytes);
-                            println!(
-                                "    {:<18} {:<10} saved={:<10} hot={:<10} offloaded={:<10} files={}",
+                            let line = format!(
+                                "{:<16} {:<8} saved={:<9} hot={:<9} off={:<9} files={}",
                                 d.drive,
                                 d.provider,
                                 ByteSize::format_binary(d_saved),
@@ -3403,30 +5465,54 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                                 ByteSize::format_binary(d.offloaded_bytes),
                                 d.total_tracked_files,
                             );
+                            println!("    {}", line);
                         }
                     }
                     if !agg.skipped_drives.is_empty() {
                         println!("  skipped drives:");
                         for s in &agg.skipped_drives {
-                            println!("    {} ({}): {}", s.drive, s.config_path, s.reason);
+                            let line = format!(
+                                "{} ({}): {}",
+                                s.drive,
+                                format_display_key(&s.config_path, 48),
+                                s.reason
+                            );
+                            println!("    {}", line);
                         }
                     }
+                    if agg.overall.unreadable_paths > 0 {
+                        println!(
+                            "  warning: {} unreadable path(s) skipped across drives (permission denied)",
+                            agg.overall.unreadable_paths
+                        );
+                    }
                     if let Some(ref hp) = written_html {
-                        println!("  html report written: {hp}");
+                        println!("  html report written: {}", format_display_key(hp, 73));
                     }
                 }
                 return Ok(0);
             }
 
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
+            if let Some(html_path) = html {
+                if ops::is_protected_output_path(&root, &cfg, html_path) {
+                    return Err(error::SwapError::refused(format!(
+                        "refusing insights --html on protected control/metadata path: {}",
+                        html_path.display()
+                    )));
+                }
+                ops::check_output_file_writable(
+                    html_path,
+                    *force,
+                    "insights --html",
+                    Some(&cfg.drive.stub_suffix),
+                )?;
+            }
             let rep = insights::run_insights(&root, &cfg)?;
             let mut written_html: Option<String> = None;
             if let Some(html_path) = html {
                 let html_body = insights::render_insights_html(&rep);
-                if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(html_path, html_body)?;
+                apfs::write_file_atomic_nofollow(html_path, html_body.as_bytes())?;
                 written_html = Some(html_path.display().to_string());
             }
             if cli.json {
@@ -3436,20 +5522,22 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 }
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
-                println!(
+                let ins_hdr = format!(
                     "insights {} (provider={}, local-only, {:.1} ms):",
                     rep.drive, rep.provider, rep.elapsed_ms
                 );
-                println!(
-                    "  local SSD: {} files  private={}  logical={}  clone_savings={} ({:.2}x)",
+                println!("{}", ins_hdr);
+                let local_line = format!(
+                    "{} files  private={}  logical={}  clone_savings={} ({:.2}x)",
                     rep.local_files,
                     ByteSize::format_binary(rep.local_private_bytes),
                     ByteSize::format_binary(rep.local_logical_bytes),
                     ByteSize::format_binary(rep.clone_savings_bytes),
                     rep.clone_savings_ratio
                 );
-                println!(
-                    "  offloaded: {} files  bytes={}  packs={} ({} entries, {:.2}x pack reduction)  est_${:.4}/mo ({})",
+                println!("  local SSD: {}", local_line);
+                let off_line = format!(
+                    "{} files  bytes={}  packs={} ({} entries, {:.2}x pack reduction)  est_${:.4}/mo ({})",
                     rep.offloaded_files,
                     ByteSize::format_binary(rep.offloaded_bytes),
                     rep.unique_pack_objects,
@@ -3458,6 +5546,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     rep.est_monthly_storage_usd,
                     rep.provider
                 );
+                println!("  offloaded: {}", off_line);
                 println!(
                     "  traffic 30d: out={}  in={}  (7d: out={}  in={})",
                     ByteSize::format_binary(rep.traffic.uploaded_bytes_30d),
@@ -3468,24 +5557,29 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 println!("  StorageBench 4-provider monthly estimates:");
                 for p in &rep.provider_comparison {
                     let marker = if p.provider == rep.provider { "*" } else { " " };
-                    println!(
-                        "   {} {:<22} ${:.4}/mo  (${:.2}/36mo)  {}",
-                        marker, p.label, p.est_monthly_usd, p.est_36mo_usd, p.egress_note
+                    let prefix = format!(
+                        "   {marker} {:<23} ${:>7.4}/mo (${:>6.2}/36mo) ",
+                        p.label, p.est_monthly_usd, p.est_36mo_usd
                     );
+                    println!("{prefix}{}", p.egress_note);
                 }
                 if !rep.categories.is_empty() {
                     println!("  categories (sorted by logical bytes):");
                     for c in &rep.categories {
-                        println!(
-                            "    {:<20} {:>6.1}% (~{:>3}%)  {:>10} total  (local={} / offloaded={}, {} files)",
+                        let prefix = format!(
+                            "    {:<16} {:>5.1}% (~{:>3}%) {:>9} ",
                             c.category.as_str(),
                             c.byte_share_pct,
                             c.byte_share_pct_5,
                             ByteSize::format_binary(c.total_logical_bytes),
+                        );
+                        let detail = format!(
+                            "(local={} / offloaded={}, {} files)",
                             ByteSize::format_binary(c.local_logical_bytes),
                             ByteSize::format_binary(c.offloaded_bytes),
                             c.total_files
                         );
+                        println!("{}{}", prefix, detail);
                     }
                 }
                 if !rep.size_buckets.is_empty() {
@@ -3517,8 +5611,14 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         }
                     }
                 }
+                if rep.unreadable_paths > 0 {
+                    println!(
+                        "  warning: {} unreadable path(s) skipped (permission denied)",
+                        rep.unreadable_paths
+                    );
+                }
                 if let Some(ref hp) = written_html {
-                    println!("  html report written: {hp}");
+                    println!("  html report written: {}", format_display_key(hp, 73));
                 }
             }
             Ok(0)
@@ -3530,10 +5630,11 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
-                    println!(
+                    let line = format!(
                         "telemetry disabled (wrote telemetry = false to {})",
-                        st.config_path
+                        format_display_key(&st.config_path, 72)
                     );
+                    println!("{}", line);
                 }
                 Ok(0)
             }
@@ -3547,7 +5648,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         .as_deref()
                         .map(|e| format!(" (currently overridden by {e})"))
                         .unwrap_or_default();
-                    println!("telemetry enabled in {}{}", st.config_path, note);
+                    let line = format!(
+                        "telemetry enabled in {}{}",
+                        format_display_key(&st.config_path, 72),
+                        note
+                    );
+                    println!("{}", line);
                 }
                 Ok(0)
             }
@@ -3583,7 +5689,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                         "  endpoint:   {} (max 1 ping/{}h, {} ms timeout)",
                         st.endpoint, st.ping_interval_hours, st.timeout_ms
                     );
-                    println!("  config:     {}", st.config_path);
+                    println!("  config:     {}", format_display_key(&st.config_path, 82));
                     if let Some(ref lp) = st.last_ping_at {
                         println!("  last:       {lp}");
                     }
@@ -3650,7 +5756,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 None => (None, None),
             };
             let fb = telemetry::build_feedback_payload(
-                category,
+                category.as_str(),
                 message,
                 model.clone(),
                 harness.clone(),
@@ -3701,6 +5807,11 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
         }
 
         Cmd::Url { target, ttl } => {
+            if *ttl == 0 || *ttl > 604_800 {
+                return Err(error::SwapError::invalid_arg(format!(
+                    "--ttl must be between 1 and 604800 seconds (got {ttl})"
+                )));
+            }
             let (cfg, _, root) = load_cfg_hook(cli, hook)?;
             catalog::ensure_catalog_hydrated(&root, &cfg).await?;
             let (key, prof) = engine::resolve_remote_key_and_profile(&root, &cfg, target)?;
@@ -3725,7 +5836,7 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
     }
 }
 
-fn path_private_size(path: &Path, tiny_fallback: u64) -> u64 {
+pub(crate) fn path_private_size(path: &Path, tiny_fallback: u64) -> u64 {
     let Ok(md) = fs::symlink_metadata(path) else {
         return 0;
     };

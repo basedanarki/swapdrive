@@ -13,6 +13,40 @@ thread_local! {
 
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+/// Fast binary-header heuristic matching git/ripgrep/gitleaks:
+/// any NUL byte in the first 512 bytes, or >=6.25% non-whitespace ASCII control bytes
+/// (with at least 16 control bytes), marks high-entropy binary media (MP4/PNG/Parquet/Zstd)
+/// so the default text secret scanner does not burn CPU regex-scanning megabytes of media frames.
+#[inline]
+pub fn is_likely_binary_header(head: &[u8]) -> bool {
+    let probe = &head[..head.len().min(512)];
+    if probe.is_empty() {
+        return false;
+    }
+    if probe.contains(&0) {
+        return true;
+    }
+    if probe.len() >= 128 {
+        let ctrl = probe
+            .iter()
+            .filter(|&&b| b < 0x09 || (0x0E..0x20).contains(&b))
+            .count();
+        if ctrl >= 16 && ctrl * 16 >= probe.len() {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+pub enum SecretContentScan<'a> {
+    None,
+    /// Uses `DEFAULT_SECRET_CONTENT_REGEX` lazily only on non-binary files.
+    DefaultLazy,
+    /// Always runs the caller's custom regex (no binary skip).
+    Custom(&'a BytesRegex),
+}
+
 #[derive(Debug, Clone)]
 pub struct HashOutcome {
     pub sha256: String,
@@ -31,15 +65,46 @@ pub fn hash_reader_full(
     secret_re: Option<&BytesRegex>,
     secret_scan_max: usize,
 ) -> Result<HashOutcome> {
+    let scan = match secret_re {
+        Some(re) => SecretContentScan::Custom(re),
+        None => SecretContentScan::None,
+    };
+    hash_reader_full_fast(file, buf_bytes, compute_blake3, scan, secret_scan_max)
+}
+
+pub fn hash_reader_full_fast(
+    file: &mut File,
+    buf_bytes: usize,
+    compute_blake3: bool,
+    secret_scan: SecretContentScan<'_>,
+    secret_scan_max: usize,
+) -> Result<HashOutcome> {
     file.seek(SeekFrom::Start(0))?;
     let cap = buf_bytes.clamp(64 * 1024, 32 * 1024 * 1024);
     let mut sha = Sha256::new();
     let mut b3 = compute_blake3.then(blake3::Hasher::new);
     let mut magic_buf = [0u8; 16];
     let mut magic_len = 0usize;
-    let want_secret = secret_re.is_some() && secret_scan_max > 0;
+    let want_secret = !matches!(secret_scan, SecretContentScan::None) && secret_scan_max > 0;
     let mut secret_done = !want_secret;
     let mut has_secret = false;
+
+    let run_match = |buf: &[u8]| -> bool {
+        match secret_scan {
+            SecretContentScan::None => false,
+            SecretContentScan::DefaultLazy => {
+                if is_likely_binary_header(buf) {
+                    return false;
+                }
+                crate::config::compile_secret_content_regex(
+                    crate::config::DEFAULT_SECRET_CONTENT_REGEX,
+                )
+                .map(|re| re.is_match(buf))
+                .unwrap_or(false)
+            }
+            SecretContentScan::Custom(re) => re.is_match(buf),
+        }
+    };
 
     HASH_BUF.with(|buf_cell| -> Result<()> {
         let mut buf = buf_cell.borrow_mut();
@@ -62,19 +127,20 @@ pub fn hash_reader_full(
                     magic_len += take;
                 }
                 if !secret_done {
-                    if first_chunk && n >= secret_scan_max {
+                    if first_chunk
+                        && matches!(secret_scan, SecretContentScan::DefaultLazy)
+                        && is_likely_binary_header(slice)
+                    {
+                        secret_done = true;
+                    } else if first_chunk && n >= secret_scan_max {
                         // Zero-copy fast path: scan the first chunk in place without copying into `head`.
-                        has_secret = secret_re
-                            .map(|re| re.is_match(&slice[..secret_scan_max]))
-                            .unwrap_or(false);
+                        has_secret = run_match(&slice[..secret_scan_max]);
                         secret_done = true;
                     } else {
                         let take = (secret_scan_max - head.len()).min(n);
                         head.extend_from_slice(&slice[..take]);
                         if head.len() >= secret_scan_max {
-                            has_secret = secret_re
-                                .map(|re| re.is_match(&head))
-                                .unwrap_or(false);
+                            has_secret = run_match(&head);
                             secret_done = true;
                             head.clear();
                         }
@@ -87,7 +153,7 @@ pub fn hash_reader_full(
                 }
             }
             if !secret_done && !head.is_empty() {
-                has_secret = secret_re.map(|re| re.is_match(&head)).unwrap_or(false);
+                has_secret = run_match(&head);
             }
             head.clear();
             Ok(())
@@ -273,5 +339,38 @@ mod tests {
         sq.write_all(SQLITE_MAGIC).unwrap();
         sq.write_all(b"extra").unwrap();
         assert!(is_sqlite_header(sq.path()));
+
+        // DefaultLazy detects text secrets and SQLite while skipping binary media headers.
+        let mut txt_secret = NamedTempFile::new().unwrap();
+        txt_secret
+            .write_all(b"export GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop\n")
+            .unwrap();
+        let mut rtxt = File::open(txt_secret.path()).unwrap();
+        let out_txt = hash_reader_full_fast(
+            &mut rtxt,
+            65536,
+            false,
+            SecretContentScan::DefaultLazy,
+            1 << 20,
+        )
+        .unwrap();
+        assert!(out_txt.has_secret);
+        assert!(!out_txt.is_sqlite);
+
+        let mut rsq = File::open(sq.path()).unwrap();
+        let out_sq = hash_reader_full_fast(
+            &mut rsq,
+            65536,
+            false,
+            SecretContentScan::DefaultLazy,
+            1 << 20,
+        )
+        .unwrap();
+        assert!(out_sq.is_sqlite);
+
+        let mut bin = vec![0u8; 4096];
+        bin[..8].copy_from_slice(b"\x00\x00\x00\x18ftyp");
+        assert!(is_likely_binary_header(&bin));
+        assert!(!is_likely_binary_header(b"hello world UTF-8 text \xE2\x9C\x93\n"));
     }
 }

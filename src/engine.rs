@@ -1,7 +1,7 @@
 use crate::apfs::{
-    dir_sparse_usage, fsync_dir, host_free_bytes, is_writable, list_mount_points_nowait, mtime_ns,
-    open_files_under, open_nofollow_readonly, place_file_no_clobber, private_bytes,
-    reflink_or_copy, safe_rel_path, set_mtime_ns, stat_identity, FileLock,
+    ctime_ns, dir_sparse_usage, fsync_dir, host_free_bytes, is_writable, list_mount_points_nowait,
+    mtime_ns, open_files_under, open_nofollow_readonly, place_file_no_clobber, private_bytes,
+    reflink_or_copy, safe_rel_path, set_mtime_ns, stat_identity, stat_identity_strict, FileLock,
 };
 use crate::config::{
     expand_dir_globs, EvictionOrder, HashAlgorithm, LayoutMode, PackCompression, PolicyAction,
@@ -9,7 +9,10 @@ use crate::config::{
 };
 use crate::db::{HashRecord, MirrorRecord, PinRecord, RemoteRecord, StateDb};
 use crate::error::SwapError;
-use crate::hash::{hash_reader_full, inspect_mp4_faststart, sha256_file_fast, FaststartStatus};
+use crate::hash::{
+    hash_reader_full_fast, inspect_mp4_faststart, sha256_file_fast, FaststartStatus,
+    SecretContentScan,
+};
 use crate::mount::{mount_status, MountStatus};
 use crate::pack::{
     build_verified_pack, build_verified_pack_in_memory, extract_member_verified,
@@ -26,12 +29,11 @@ use crate::stub::{
     unique_stub_tmp_path, write_unique_stub_tmp_at, OffloadStub, ReconcileAction,
     UploadIntentMember,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::stream::FuturesUnordered;
 use futures::TryStreamExt;
 use globset::GlobSet;
 use rayon::prelude::*;
-use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -235,12 +237,17 @@ pub async fn run_status(
         scan.total_private_bytes
     };
 
+    let backend_id = cfg.backend_identity_key(root);
     let (active_pins, active_pin_bytes, idx_objs, idx_bytes) =
         match StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))? {
             Some(db) => {
                 let pins = db.pins_list(true)?;
                 let pbytes: u64 = pins.iter().map(|p| p.bytes).sum();
-                let (io, ib) = db.remote_summary()?;
+                let (io, ib) = if db.remote_matches_backend(&backend_id) {
+                    db.remote_summary()?
+                } else {
+                    (0, 0)
+                };
                 (pins.len(), pbytes, io, ib)
             }
             None => (0, 0, 0, 0),
@@ -268,11 +275,11 @@ pub async fn run_status(
         drive: cfg.drive.name.clone(),
         root: root.display().to_string(),
         scan_root: cfg.scan_root_path(root).display().to_string(),
-        backend_kind: format!("{:?}", cfg.backend.kind).to_ascii_lowercase(),
+        backend_kind: cfg.backend.kind.as_str().to_string(),
         bucket: cfg.backend.bucket.clone(),
         prefix: cfg.normalized_prefix(),
-        layout_mode: format!("{:?}", cfg.layout.mode).to_ascii_lowercase(),
-        transfer_engine: format!("{:?}", cfg.transfer.engine).to_ascii_lowercase(),
+        layout_mode: cfg.layout.mode.as_str().to_string(),
+        transfer_engine: cfg.transfer.engine.as_str().to_string(),
         scan_elapsed_ms: scan.elapsed_ms,
         local_files: scan.total_files,
         local_private_bytes: scan.total_private_bytes,
@@ -359,7 +366,7 @@ pub fn acquire_write_lease(
     let state_dir = cfg.state_dir_path(root);
     // Respect any legacy v0.3 writer holding `drive.lock`.
     if FileLock::is_exclusively_locked(&state_dir.join("drive.lock")) {
-        return Err(SwapError::refused(format!(
+        return Err(SwapError::lock_busy(format!(
             "another swapdrive write command holds legacy drive.lock (requested by {caller})"
         )));
     }
@@ -386,7 +393,7 @@ pub fn acquire_write_lease(
                     "another swapdrive write command holds write.lock (requested by {caller})"
                 ),
             };
-            Err(SwapError::refused(detail))
+            Err(SwapError::lock_busy(detail))
         }
     }
 }
@@ -416,7 +423,7 @@ pub struct Guard {
     mirror_globs: GlobSet,
     never_globs: GlobSet,
     policy_rules: Vec<CompiledPolicyRule>,
-    hardcoded_abs: Vec<PathBuf>,
+    pub(crate) drive_paths: crate::paths::DrivePaths,
     pinned_paths: Vec<String>,
     open_files: Option<HashSet<String>>,
     check_open: bool,
@@ -461,7 +468,7 @@ impl Guard {
             mirror_globs: build_globset(&expand_dir_globs(&cfg.budget.mirror_paths))?,
             never_globs: build_globset(&cfg.budget.never_offload)?,
             policy_rules,
-            hardcoded_abs: cfg.hardcoded_exclude_abs(root),
+            drive_paths: crate::paths::DrivePaths::from_config(root, cfg),
             pinned_paths: pins
                 .iter()
                 .map(|p| p.path.trim_start_matches("./").trim_end_matches('/').to_string())
@@ -471,14 +478,9 @@ impl Guard {
         })
     }
 
-    pub fn is_hardcoded(&self, root: &Path, rel: &str) -> bool {
-        if rel == "swapdrive.toml" || rel.starts_with(".swapdrive/") || rel == "cold.toml" || rel.starts_with(".cold/") || self.never_globs.is_match(rel) {
-            return true;
-        }
-        let abs = root.join(rel);
-        self.hardcoded_abs
-            .iter()
-            .any(|p| abs == *p || abs.starts_with(p))
+    #[inline]
+    pub fn is_hardcoded(&self, _root: &Path, rel: &str) -> bool {
+        self.drive_paths.is_control_rel(rel) || self.never_globs.is_match(rel)
     }
 
     pub fn policy_for(&self, root: &Path, rel: &str, size: u64) -> PolicyMatch {
@@ -665,6 +667,8 @@ pub struct Candidate {
     pub sha256: String,
     pub blake3: Option<String>,
     pub mtime_ns: i64,
+    #[serde(skip)]
+    pub ctime_ns: i64,
     pub ino: u64,
     pub dev: u64,
     pub mode: u32,
@@ -699,6 +703,12 @@ pub struct PlanReport {
     pub plannable_clone_groups: usize,
     pub candidates: Vec<Candidate>,
     pub kept_bytes_by_reason: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unreadable_paths: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 fn now_epoch_secs() -> f64 {
@@ -798,14 +808,16 @@ pub fn build_plan(root: &Path, cfg: &SwapConfig, limit: usize) -> Result<PlanRep
             block_both(&mut sha_blocked, &mut ino_blocked);
             continue;
         }
-        if h.size != f.logical_bytes || h.mtime_ns != f.mtime_ns || h.ino != f.ino {
+        if !h.matches_stat(f.logical_bytes, f.mtime_ns, f.ctime_ns, f.ino, f.dev) {
             bump_kept("changed since hashed", f.logical_bytes);
             block_both(&mut sha_blocked, &mut ino_blocked);
             continue;
         }
         let remote_rec = match &db_opt {
-            Some(db) => db.find_remote_for_path_or_sha(&f.rel_path, &sha, require_exact)?,
-            None => None,
+            Some(db) if db.remote_matches_backend(&cfg.backend_identity_key(root)) => {
+                db.find_remote_for_path_or_sha(&f.rel_path, &sha, require_exact)?
+            }
+            _ => None,
         };
         let Some(loc) = remote_rec else {
             bump_kept("not in the bucket yet", f.logical_bytes);
@@ -841,6 +853,7 @@ pub fn build_plan(root: &Path, cfg: &SwapConfig, limit: usize) -> Result<PlanRep
             sha256: sha.clone(),
             blake3: h.blake3.clone(),
             mtime_ns: f.mtime_ns,
+            ctime_ns: f.ctime_ns,
             ino: f.ino,
             dev: f.dev,
             mode: f.mode,
@@ -981,6 +994,7 @@ pub fn build_plan(root: &Path, cfg: &SwapConfig, limit: usize) -> Result<PlanRep
         plannable_clone_groups: clone_groups_count,
         candidates: all_cands,
         kept_bytes_by_reason: kept,
+        unreadable_paths: scan.excluded.unreadable,
     })
 }
 
@@ -1092,7 +1106,11 @@ fn safe_rel_path_cached(
     rel: &str,
     verified_parents: &HashSet<PathBuf>,
 ) -> Option<(String, PathBuf)> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+    if rel.is_empty()
+        || crate::apfs::has_invalid_rel_chars(rel)
+        || rel.starts_with('/')
+        || crate::apfs::has_invalid_root_colon_prefix(rel)
+    {
         return None;
     }
     let mut norm = rel;
@@ -1122,7 +1140,11 @@ fn validate_safe_rel_with_cache(
     rel: &str,
     checked_dirs: &mut HashSet<PathBuf>,
 ) -> Option<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+    if rel.is_empty()
+        || crate::apfs::has_invalid_rel_chars(rel)
+        || rel.starts_with('/')
+        || crate::apfs::has_invalid_root_colon_prefix(rel)
+    {
         return None;
     }
     let mut norm = rel;
@@ -1176,6 +1198,22 @@ fn evict_batch_inner(
     let mut checked_dirs: HashSet<PathBuf> = HashSet::new();
     let mut resolved: Vec<(&Candidate, PathBuf)> = Vec::with_capacity(batch.len());
     for c in batch {
+        if crate::archive::validate_logical_rel_path(&c.path).is_err() {
+            let why = format!("logical path {:?} is invalid or escaping; refusing eviction", c.path);
+            return Err(if is_group {
+                format!("clone group member {}: {why}", c.path)
+            } else {
+                why
+            });
+        }
+        if crate::archive::validate_strict_remote_key(&c.key).is_err() {
+            let why = format!("remote key {:?} is invalid or escaping; refusing eviction", c.key);
+            return Err(if is_group {
+                format!("clone group member {}: {why}", c.path)
+            } else {
+                why
+            });
+        }
         let Some(&listed) = remote_sizes.get(&c.key) else {
             let why = format!("object {} is not listed in the bucket", c.key);
             return Err(if is_group {
@@ -1237,7 +1275,12 @@ fn evict_batch_inner(
             if !st0.is_file() {
                 return Err("not a regular file".into());
             }
-            if st0.size() != c.bytes || mtime_ns(&st0) != c.mtime_ns || st0.ino() != c.ino {
+            if st0.size() != c.bytes
+                || mtime_ns(&st0) != c.mtime_ns
+                || (c.ctime_ns != 0 && ctime_ns(&st0) != c.ctime_ns)
+                || st0.ino() != c.ino
+                || st0.dev() != c.dev
+            {
                 return Err("changed since hashed".into());
             }
             let got_sha = sha256_file_fast(&mut file, hash_buf)
@@ -1246,7 +1289,7 @@ fn evict_batch_inner(
                 return Err("bytes changed since hashed".into());
             }
             let st1 = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
-            if stat_identity(&st1) != stat_identity(&st0) {
+            if stat_identity_strict(&st1) != stat_identity_strict(&st0) {
                 return Err("changed while verified".into());
             }
             st1
@@ -1255,7 +1298,12 @@ fn evict_batch_inner(
             if st0.file_type().is_symlink() || !st0.is_file() {
                 return Err("not a regular file".into());
             }
-            if st0.size() != c.bytes || mtime_ns(&st0) != c.mtime_ns || st0.ino() != c.ino {
+            if st0.size() != c.bytes
+                || mtime_ns(&st0) != c.mtime_ns
+                || (c.ctime_ns != 0 && ctime_ns(&st0) != c.ctime_ns)
+                || st0.ino() != c.ino
+                || st0.dev() != c.dev
+            {
                 return Err("changed since hashed".into());
             }
             st0
@@ -1267,11 +1315,16 @@ fn evict_batch_inner(
         let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
         let staged = abs.with_file_name(format!(".{fname}.evicting.{pid}.{idx}"));
 
+        let location_desc = match cfg.backend.kind {
+            crate::config::BackendKind::Local => "local remote storage",
+            crate::config::BackendKind::Gdrive => "Google Drive remote storage",
+            _ => "remote object storage",
+        };
         let stub_body = OffloadStub {
             stub_version: 1,
             offloaded: format!(
-                "The bytes of this file are in the private bucket, verified by sha256. Restore it with: cold pull {}",
-                c.path
+                "The bytes of this file are offloaded to {location_desc}, verified by sha256. Restore it with: swapdrive pull {}",
+                crate::error::shell_quote_path(&c.path)
             ),
             path: c.path.clone(),
             bytes: c.bytes,
@@ -1591,8 +1644,14 @@ pub struct PushReport {
     pub deduped_in_batch: usize,
     pub uploaded_objects: usize,
     pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub would_upload_objects: usize,
+    #[serde(default)]
+    pub would_upload_bytes: u64,
     pub packed_files: usize,
     pub already_remote: usize,
+    #[serde(default)]
+    pub would_evict: Vec<String>,
     pub evict_offloaded: Vec<OffloadedRow>,
     pub evict_refused: Vec<RefusedRow>,
     pub failed: Vec<RefusedRow>,
@@ -1788,6 +1847,7 @@ pub async fn reconcile_upload_intents(
                         })
                         .collect();
                     if let Some(ref mut d) = db {
+                        d.prepare_remote_backend(&cfg.backend_identity_key(root))?;
                         d.upsert_remotes(&recs)?;
                     }
                     append_journal(
@@ -1904,7 +1964,10 @@ pub(crate) async fn run_push_inner(
 ) -> Result<PushReport> {
     let t0 = Instant::now();
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused("STOP file is present; refusing push"));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing push",
+            cfg.stop_file_display()
+        )));
     }
     if force_create_only {
         if cfg.backend.kind == crate::config::BackendKind::Gdrive {
@@ -1920,6 +1983,30 @@ pub(crate) async fn run_push_inner(
     }
 
     let normalized_targets = normalize_targets(root, targets)?;
+    for t in &normalized_targets {
+        if t != "." && crate::ops::is_protected_control_path(root, cfg, t) {
+            return Err(SwapError::refused(format!(
+                "refusing {} on protected control/metadata path {t:?}",
+                if record_mirror_all { "sync" } else { "push" }
+            )));
+        }
+    }
+    if !record_mirror_all && !only_mirror_policy {
+        for t in &normalized_targets {
+            if t == "." {
+                continue;
+            }
+            let abs = root.join(t);
+            let stub_abs = stub_path_for(&abs, &cfg.drive.stub_suffix);
+            let abs_md = crate::ops::check_path_accessible(&abs, t)?;
+            let stub_md = crate::ops::check_path_accessible(&stub_abs, t)?;
+            if abs_md.is_none() && stub_md.is_none() {
+                return Err(SwapError::missing(format!(
+                    "no file, directory, or stub at {t}"
+                )));
+            }
+        }
+    }
     let lease_scope = if normalized_targets.is_empty() {
         "*".to_string()
     } else {
@@ -1943,7 +2030,6 @@ pub(crate) async fn run_push_inner(
 
     let scan = scan_drive_targets(root, cfg, &normalized_targets, true, false, 0)?;
     let mut selected: Vec<ScannedFile> = scan.files;
-    let matched_files_raw = selected.len();
 
     let mut db = if execute {
         Some(StateDb::open(&cfg.state_dir_path(root))?)
@@ -1964,17 +2050,14 @@ pub(crate) async fn run_push_inner(
         Guard::build_with_open(root, cfg, &pins, false)?
     };
 
+    selected.retain(|f| !policy_guard.is_hardcoded(root, &f.rel_path));
     if only_mirror_policy {
         selected.retain(|f| {
             policy_guard.policy_for(root, &f.rel_path, f.logical_bytes).action
                 == PolicyAction::Mirror
         });
     }
-    let matched_files = if only_mirror_policy {
-        selected.len()
-    } else {
-        matched_files_raw
-    };
+    let matched_files = selected.len();
 
     let mut skipped_keep_local = 0usize;
     if skip_keep {
@@ -1995,7 +2078,22 @@ pub(crate) async fn run_push_inner(
 
     let want_blake3 = cfg.hash.dual_blake3 || cfg.hash.algorithm == HashAlgorithm::Blake3;
     let buf_bytes = cfg.hash.buffer_bytes.as_usize();
-    let secret_re = BytesRegex::new(&cfg.scan.secret_content_regex)?;
+    let custom_secret_re = if cfg.scan.secret_content_regex.trim().is_empty()
+        || cfg.scan.secret_content_regex == crate::config::DEFAULT_SECRET_CONTENT_REGEX
+    {
+        None
+    } else {
+        Some(crate::config::compile_secret_content_regex(
+            &cfg.scan.secret_content_regex,
+        )?)
+    };
+    let secret_scan = if cfg.scan.secret_content_regex.trim().is_empty() {
+        SecretContentScan::None
+    } else if let Some(ref re) = custom_secret_re {
+        SecretContentScan::Custom(re)
+    } else {
+        SecretContentScan::DefaultLazy
+    };
     let secret_max = cfg.scan.secret_content_scan_max_bytes.as_usize();
     let skip_cached = cfg.hash.skip_unchanged_stat;
     let now_s = now_epoch_secs();
@@ -2004,12 +2102,19 @@ pub(crate) async fn run_push_inner(
     let mut reused = 0usize;
     let mut to_hash: Vec<&ScannedFile> = Vec::new();
     let mut ready_hashes: Vec<(&ScannedFile, HashRecord)> = Vec::new();
-    let mut failed: Vec<RefusedRow> = Vec::new();
+    let mut failed: Vec<RefusedRow> = scan
+        .unreadable_dirs
+        .into_iter()
+        .map(|(path, why)| RefusedRow {
+            path,
+            why: format!("cannot read directory: {why}"),
+        })
+        .collect();
 
     for f in &selected {
         if skip_cached {
             if let Some(prev) = cached_hashes.get(&f.rel_path) {
-                if prev.size == f.logical_bytes && prev.mtime_ns == f.mtime_ns && prev.ino == f.ino {
+                if prev.matches_stat(f.logical_bytes, f.mtime_ns, f.ctime_ns, f.ino, f.dev) {
                     reused += 1;
                     ready_hashes.push((f, prev.clone()));
                     continue;
@@ -2027,8 +2132,17 @@ pub(crate) async fn run_push_inner(
     }
 
     let workers = cfg.effective_workers(cfg.hash.parallel_workers);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    let pool = crate::paths::shared_rayon_pool(workers)?;
     let ts_hash = now_iso();
+    let root_pfx = format!("{}/", root.display());
+    let root_can_pfx = Some(format!("{}/", policy_guard.drive_paths.root_canon.display()));
+    let clean_why = |raw: String| -> String {
+        let mut s = raw.replace(&root_pfx, "");
+        if let Some(ref cp) = root_can_pfx {
+            s = s.replace(cp, "");
+        }
+        crate::error::redact_sensitive(&s)
+    };
     let hashed_results: Vec<std::result::Result<(&ScannedFile, HashRecord), RefusedRow>> = pool
         .install(|| {
             to_hash
@@ -2036,28 +2150,28 @@ pub(crate) async fn run_push_inner(
                 .map(|f| {
                     let mut file = open_nofollow_readonly(&f.abs_path).map_err(|e| RefusedRow {
                         path: f.rel_path.clone(),
-                        why: e.to_string(),
+                        why: clean_why(format!("{e:#}")),
                     })?;
                     let st_before = file.metadata().map_err(|e| RefusedRow {
                         path: f.rel_path.clone(),
-                        why: e.to_string(),
+                        why: clean_why(format!("{e:#}")),
                     })?;
-                    let out = hash_reader_full(
+                    let out = hash_reader_full_fast(
                         &mut file,
                         buf_bytes,
                         want_blake3,
-                        Some(&secret_re),
+                        secret_scan,
                         secret_max,
                     )
                     .map_err(|e| RefusedRow {
                         path: f.rel_path.clone(),
-                        why: e.to_string(),
+                        why: clean_why(format!("{e:#}")),
                     })?;
                     let st_after = file.metadata().map_err(|e| RefusedRow {
                         path: f.rel_path.clone(),
-                        why: e.to_string(),
+                        why: clean_why(format!("{e:#}")),
                     })?;
-                    if stat_identity(&st_before) != stat_identity(&st_after) {
+                    if stat_identity_strict(&st_before) != stat_identity_strict(&st_after) {
                         return Err(RefusedRow {
                             path: f.rel_path.clone(),
                             why: "changed while hashing".into(),
@@ -2069,6 +2183,7 @@ pub(crate) async fn run_push_inner(
                             rel_path: f.rel_path.clone(),
                             size: st_after.size(),
                             mtime_ns: mtime_ns(&st_after),
+                            ctime_ns: ctime_ns(&st_after),
                             ino: st_after.ino(),
                             dev: st_after.dev(),
                             sha256: out.sha256,
@@ -2099,7 +2214,7 @@ pub(crate) async fn run_push_inner(
         }
     }
 
-    let mut skipped_sec_sql = 0usize;
+    let mut skipped_sec_sql = scan.excluded.secret_name as usize;
     let mut upload_candidates: Vec<(&ScannedFile, HashRecord)> = Vec::new();
     for (f, hr) in ready_hashes {
         if hr.is_secret || (cfg.scan.skip_sqlite && hr.is_sqlite) {
@@ -2118,8 +2233,12 @@ pub(crate) async fn run_push_inner(
     let mut remote_map: HashMap<String, RemoteRecord> = HashMap::new();
     let mut per_run_spent = 0u64;
     let run_cap = cfg.transfer.per_run_upload_cap_bytes.as_u64();
+    let current_backend_id = cfg.backend_identity_key(root);
+    let remote_index_matches_backend = db
+        .as_ref()
+        .is_some_and(|d| d.remote_matches_backend(&current_backend_id));
     let remote_cap = cfg.transfer.remote_cap_bytes.as_u64();
-    let indexed_remote_bytes = if remote_cap > 0 {
+    let indexed_remote_bytes = if remote_cap > 0 && remote_index_matches_backend {
         match &db {
             Some(d) => d.remote_summary().map(|(_, b)| b).unwrap_or(0),
             None => 0,
@@ -2129,9 +2248,13 @@ pub(crate) async fn run_push_inner(
     };
 
     for (f, hr) in upload_candidates {
-        let existing = match &db {
-            Some(d) => d.find_remote_for_path_or_sha(&f.rel_path, &hr.sha256, require_exact)?,
-            None => None,
+        let existing = if remote_index_matches_backend {
+            match &db {
+                Some(d) => d.find_remote_for_path_or_sha(&f.rel_path, &hr.sha256, require_exact)?,
+                None => None,
+            }
+        } else {
+            None
         };
         if let Some(rec) = existing {
             if rec.bytes == f.logical_bytes {
@@ -2218,6 +2341,41 @@ pub(crate) async fn run_push_inner(
             let psum: u64 = pack_pool.iter().map(|(f, _)| f.logical_bytes).sum();
             ((psum / cfg.layout.pack_max_bytes.as_u64().max(1)) + 1) as usize
         };
+        let planned_objs = standalone_list.len() + pack_obj_est;
+        let mut would_evict = Vec::new();
+        let mut dry_evict_refused = Vec::new();
+        if evict {
+            let mut planned_remote: HashSet<&str> =
+                remote_map.keys().map(String::as_str).collect();
+            for (f, _) in standalone_list.iter().chain(pack_pool.iter()) {
+                planned_remote.insert(f.rel_path.as_str());
+            }
+            for dups in sha_dups.values() {
+                for (f, _) in dups {
+                    planned_remote.insert(f.rel_path.as_str());
+                }
+            }
+            let pins = match &db {
+                Some(d) => d.pins_list(true)?,
+                None => Vec::new(),
+            };
+            let guard = Guard::build(root, cfg, &pins)?;
+            for f in &selected {
+                if !planned_remote.contains(f.rel_path.as_str()) {
+                    continue;
+                }
+                if let Some(why) = guard.why_keep_sized(root, &f.rel_path, f.logical_bytes) {
+                    if !(force_evict_keep && why == "on keep_local") {
+                        dry_evict_refused.push(RefusedRow {
+                            path: f.rel_path.clone(),
+                            why: why.to_string(),
+                        });
+                        continue;
+                    }
+                }
+                would_evict.push(f.rel_path.clone());
+            }
+        }
         return Ok(PushReport {
             drive: cfg.drive.name.clone(),
             execute: false,
@@ -2228,12 +2386,15 @@ pub(crate) async fn run_push_inner(
             reused_hashes: reused,
             skipped_secret_or_sqlite: skipped_sec_sql,
             deduped_in_batch,
-            uploaded_objects: standalone_list.len() + pack_obj_est,
+            uploaded_objects: planned_objs,
             uploaded_bytes: up_bytes,
+            would_upload_objects: planned_objs,
+            would_upload_bytes: up_bytes,
             packed_files: pack_pool.len(),
             already_remote,
+            would_evict,
             evict_offloaded: Vec::new(),
-            evict_refused: Vec::new(),
+            evict_refused: dry_evict_refused,
             failed,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
@@ -2348,6 +2509,7 @@ pub(crate) async fn run_push_inner(
     let mut standalone_done = 0usize;
     let mut pending_db_recs: Vec<RemoteRecord> = Vec::new();
     let mut upload_journal_done: Vec<serde_json::Value> = Vec::new();
+    let mut pending_samples: Vec<(u64, &str, &str, u64, u64, u16)> = Vec::new();
     let provider_tag = cfg.telemetry_provider_name();
     while standalone_iter.peek().is_some() || !tasks.is_empty() {
         while tasks.len() < up_aimd.current() {
@@ -2401,16 +2563,14 @@ pub(crate) async fn run_push_inner(
         let (tx_id, rel, sha, b3, sz, key, op_ms, res) = joined;
         match res {
             Ok(receipt) => {
-                if let Some(ref d) = db {
-                    let _ = d.record_transfer_sample(
-                        now_epoch_secs() as u64,
-                        provider_tag,
-                        "put",
-                        receipt.bytes,
-                        op_ms,
-                        200,
-                    );
-                }
+                pending_samples.push((
+                    now_epoch_secs() as u64,
+                    provider_tag,
+                    "put",
+                    receipt.bytes,
+                    op_ms,
+                    200,
+                ));
                 let rec = RemoteRecord {
                     object_key: key.clone(),
                     rel_path: Some(rel.clone()),
@@ -2456,6 +2616,11 @@ pub(crate) async fn run_push_inner(
                 let _ = up_aimd.record_success(receipt.bytes);
             }
             Err(e) => {
+                if matches!(e.downcast_ref::<SwapError>(), Some(SwapError::Refused(_)))
+                    && e.to_string().contains("symlinked path")
+                {
+                    return Err(e);
+                }
                 let msg = e.to_string();
                 let is_conflict = matches!(e.downcast_ref::<SwapError>(), Some(SwapError::Conflict(_)));
                 let err_code = infer_http_error_status(&msg);
@@ -2464,16 +2629,14 @@ pub(crate) async fn run_push_inner(
                     || msg.to_ascii_lowercase().contains("timed out");
                 let _ = up_aimd.record_error(is_throttle);
                 if err_code > 0 {
-                    if let Some(ref d) = db {
-                        let _ = d.record_transfer_sample(
-                            now_epoch_secs() as u64,
-                            provider_tag,
-                            "put",
-                            0,
-                            op_ms,
-                            err_code,
-                        );
-                    }
+                    pending_samples.push((
+                        now_epoch_secs() as u64,
+                        provider_tag,
+                        "put",
+                        0,
+                        op_ms,
+                        err_code,
+                    ));
                 }
                 // Abort immediately on pre-upload local errors and hard 412 conflicts so
                 // `reconcile_upload_intents` never misattributes a conflicted object as ours.
@@ -2500,11 +2663,12 @@ pub(crate) async fn run_push_inner(
                 failed.push(RefusedRow { path: rel, why: msg });
             }
         }
-        // Flush `remote_index` strictly BEFORE WAL `upload-commit` in batches of 16 so SQLite
-        // commit overhead drops 16x while preserving `UploadCommit => InRemoteIndex`.
-        if pending_db_recs.len() >= 16 || upload_journal_done.len() >= 16 {
+        // Flush `remote_index` strictly BEFORE WAL `upload-commit` in batches of 128 so SQLite
+        // commit overhead drops 128x while preserving `UploadCommit => InRemoteIndex`.
+        if pending_db_recs.len() >= 128 || upload_journal_done.len() >= 128 {
             if !pending_db_recs.is_empty() {
                 if let Some(ref mut d) = db {
+                    d.prepare_remote_backend(&current_backend_id)?;
                     d.upsert_remotes(&pending_db_recs)?;
                 }
                 pending_db_recs.clear();
@@ -2524,6 +2688,7 @@ pub(crate) async fn run_push_inner(
     }
     if !pending_db_recs.is_empty() {
         if let Some(ref mut d) = db {
+            d.prepare_remote_backend(&current_backend_id)?;
             d.upsert_remotes(&pending_db_recs)?;
         }
         pending_db_recs.clear();
@@ -2928,16 +3093,14 @@ pub(crate) async fn run_push_inner(
                         packs_finished += 1;
                         match res {
                             Ok(receipt) => {
-                                if let Some(ref d) = db {
-                                    let _ = d.record_transfer_sample(
-                                        now_epoch_secs() as u64,
-                                        provider_tag,
-                                        "put",
-                                        receipt.bytes,
-                                        pack_ms,
-                                        200,
-                                    );
-                                }
+                                pending_samples.push((
+                                    now_epoch_secs() as u64,
+                                    provider_tag,
+                                    "put",
+                                    receipt.bytes,
+                                    pack_ms,
+                                    200,
+                                ));
                                 let ts = now_iso();
                                 let mut pack_db_recs: Vec<RemoteRecord> =
                                     Vec::with_capacity(built.included.len());
@@ -2979,6 +3142,7 @@ pub(crate) async fn run_push_inner(
                                     packed_files += 1;
                                 }
                                 if let Some(ref mut d) = db {
+                                    d.prepare_remote_backend(&current_backend_id)?;
                                     d.upsert_remotes(&pack_db_recs)?;
                                 }
                                 let _ = append_journal(
@@ -3020,16 +3184,14 @@ pub(crate) async fn run_push_inner(
                                     || msg.to_ascii_lowercase().contains("timed out");
                                 let _ = up_aimd.record_error(is_throttle);
                                 if err_code > 0 {
-                                    if let Some(ref d) = db {
-                                        let _ = d.record_transfer_sample(
-                                            now_epoch_secs() as u64,
-                                            provider_tag,
-                                            "put",
-                                            0,
-                                            pack_ms,
-                                            err_code,
-                                        );
-                                    }
+                                    pending_samples.push((
+                                        now_epoch_secs() as u64,
+                                        provider_tag,
+                                        "put",
+                                        0,
+                                        pack_ms,
+                                        err_code,
+                                    ));
                                 }
                                 if is_conflict {
                                     let _ = append_journal(
@@ -3103,6 +3265,7 @@ pub(crate) async fn run_push_inner(
         }
         if !mrows.is_empty() {
             if let Some(ref mut d) = db {
+                d.prepare_remote_backend(&current_backend_id)?;
                 d.upsert_mirrors(&mrows)?;
             }
         }
@@ -3160,6 +3323,7 @@ pub(crate) async fn run_push_inner(
                 sha256: loc.sha256.clone(),
                 blake3: loc.blake3.clone(),
                 mtime_ns: f.mtime_ns,
+                ctime_ns: f.ctime_ns,
                 ino: f.ino,
                 dev: f.dev,
                 mode: f.mode,
@@ -3214,6 +3378,13 @@ pub(crate) async fn run_push_inner(
         }
     }
 
+    if !pending_samples.is_empty() {
+        if let Some(ref mut d) = db {
+            let _ = d.record_transfer_samples_batch(&pending_samples);
+        }
+        pending_samples.clear();
+    }
+
     // Automatic post-push housekeeping under the active write lease:
     // 1. Compact committed WAL journal pairs once the journal exceeds 4 MiB.
     // 2. Fold hot catalog staging tables into Split-Layer Merkle + Packed Blob superblocks
@@ -3246,8 +3417,11 @@ pub(crate) async fn run_push_inner(
         deduped_in_batch,
         uploaded_objects,
         uploaded_bytes,
+        would_upload_objects: 0,
+        would_upload_bytes: 0,
         packed_files,
         already_remote,
+        would_evict: Vec::new(),
         evict_offloaded,
         evict_refused,
         failed,
@@ -3272,6 +3446,8 @@ pub struct EnforceReport {
     pub offloaded: Vec<OffloadedRow>,
     pub refused: Vec<RefusedRow>,
     pub kept_bytes_by_reason: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unreadable_paths: u64,
 }
 
 pub async fn run_enforce(
@@ -3290,6 +3466,12 @@ pub(crate) async fn run_enforce_inner(
     max_bytes_override: Option<u64>,
     already_locked: bool,
 ) -> Result<EnforceReport> {
+    if execute && cfg.is_stop_present(root) {
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; nothing offloaded",
+            cfg.stop_file_display()
+        )));
+    }
     if !cfg.budget.enabled {
         return Ok(EnforceReport {
             drive: cfg.drive.name.clone(),
@@ -3305,15 +3487,13 @@ pub(crate) async fn run_enforce_inner(
             offloaded: Vec::new(),
             refused: Vec::new(),
             kept_bytes_by_reason: BTreeMap::new(),
+            unreadable_paths: 0,
         });
     }
 
     let mut _lock = None;
     let mut reconciled = Vec::new();
     if execute {
-        if cfg.is_stop_present(root) {
-            return Err(SwapError::refused("STOP is set; nothing offloaded"));
-        }
         _lock = if !already_locked {
             Some(acquire_write_lease(root, cfg, "enforce", "budget")?)
         } else {
@@ -3347,6 +3527,7 @@ pub(crate) async fn run_enforce_inner(
             offloaded: Vec::new(),
             refused: Vec::new(),
             kept_bytes_by_reason: plan.kept_bytes_by_reason,
+            unreadable_paths: plan.unreadable_paths,
         });
     }
 
@@ -3377,6 +3558,7 @@ pub(crate) async fn run_enforce_inner(
             offloaded: Vec::new(),
             refused: Vec::new(),
             kept_bytes_by_reason: plan.kept_bytes_by_reason,
+            unreadable_paths: plan.unreadable_paths,
         });
     }
 
@@ -3429,7 +3611,7 @@ pub(crate) async fn run_enforce_inner(
         }
     }
 
-    let after = scan_drive(root, cfg, false, false, 0)?.total_private_bytes;
+    let after_scan = scan_drive(root, cfg, false, false, 0)?;
     Ok(EnforceReport {
         drive: cfg.drive.name.clone(),
         execute: true,
@@ -3437,13 +3619,14 @@ pub(crate) async fn run_enforce_inner(
         budget_bytes: cap,
         low_water_bytes: low,
         used_before,
-        used_after: after,
+        used_after: after_scan.total_private_bytes,
         freed_bytes: freed,
         reconciled,
         would_offload: Vec::new(),
         offloaded,
         refused,
         kept_bytes_by_reason: plan.kept_bytes_by_reason,
+        unreadable_paths: after_scan.excluded.unreadable.max(plan.unreadable_paths),
     })
 }
 
@@ -3468,27 +3651,125 @@ pub struct PullReport {
     pub items: Vec<PullItem>,
 }
 
-pub(crate) fn collect_pull_stubs(root: &Path, cfg: &SwapConfig, targets: &[String]) -> Vec<PathBuf> {
+/// Refuse stubs explicitly tagged with a different bucket than the configured drive bucket.
+pub(crate) fn check_stub_bucket_match(
+    cfg: &SwapConfig,
+    stub: &OffloadStub,
+) -> std::result::Result<(), String> {
+    if let Some(ref sb) = stub.bucket {
+        if !sb.is_empty() && sb != &cfg.backend.bucket {
+            return Err(format!(
+                "stub bucket {sb:?} does not match configured backend.bucket {:?}",
+                cfg.backend.bucket
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Authoritative stub-restore target validator: enforces drive-root containment, no symlinks,
+/// exact stub-location binding (`stub.path` must match the stub's own path minus `stub_suffix`),
+/// and refuses hardcoded control/metadata paths (`.git/**`, `.swapdrive/**`, `.cold/**`, configs).
+pub(crate) fn validate_stub_restore_target(
+    root: &Path,
+    cfg: Option<&SwapConfig>,
+    stub_suffix: &str,
+    stub_path: &Path,
+    s_path: &str,
+    s_key: Option<&str>,
+    verified_parents: Option<&HashSet<PathBuf>>,
+) -> std::result::Result<(String, PathBuf), &'static str> {
+    if let Some(k) = s_key {
+        if crate::archive::validate_strict_remote_key(k).is_err() {
+            return Err("stub key escapes remote prefix or is not a valid relative object key");
+        }
+    }
+    let resolved = match verified_parents {
+        Some(vp) => safe_rel_path_cached(root, s_path, vp),
+        None => safe_rel_path(root, s_path),
+    };
+    let Some((norm_rel, dest)) = resolved else {
+        return Err("stub path escapes drive root or traverses symlink");
+    };
+    let protected = match cfg {
+        Some(c) => crate::ops::is_protected_control_path(root, c, &norm_rel),
+        None => crate::ops::is_protected_control_rel(&norm_rel),
+    };
+    if protected {
+        return Err("stub target is a protected control/metadata path (.git, .swapdrive, config)");
+    }
+    if let Ok(md) = fs::symlink_metadata(stub_path) {
+        if md.file_type().is_symlink() {
+            return Err("stub path is a symlink (symlinks are refused)");
+        }
+    }
+    let root_can = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // Resolve the stub to its true on-disk casing (APFS case-insensitive lookups like
+    // `DATA.BIN.OFFLOADED` resolve to `data.bin.offloaded`), while still refusing any
+    // stub whose real on-disk location differs from `stub.path` (redirected restore).
+    let stub_on_disk = stub_path
+        .canonicalize()
+        .unwrap_or_else(|_| stub_path.to_path_buf());
+    let expected_real = crate::stub::real_path_from_stub(&stub_on_disk, stub_suffix)
+        .and_then(|p| {
+            p.strip_prefix(&root_can)
+                .or_else(|_| p.strip_prefix(root))
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        });
+    if expected_real.as_deref() != Some(norm_rel.as_str()) {
+        return Err("stub internal path does not match stub location (refusing redirected restore)");
+    }
+    Ok((norm_rel, dest))
+}
+
+pub(crate) fn collect_pull_stubs(
+    root: &Path,
+    cfg: &SwapConfig,
+    targets: &[String],
+) -> Result<Vec<PathBuf>> {
     let suffix = &cfg.drive.stub_suffix;
+    let normalized = normalize_targets(root, targets)?;
     let mut stubs = Vec::new();
     let mut seen = HashSet::new();
-    for raw in targets {
-        let p = if Path::new(raw).is_absolute() {
-            PathBuf::from(raw)
+    for rel in normalized {
+        if rel != "." && crate::ops::is_protected_control_path(root, cfg, &rel) {
+            return Err(SwapError::refused(format!(
+                "refusing pull on protected control/metadata path {rel:?}"
+            )));
+        }
+        let p = if rel == "." {
+            root.to_path_buf()
         } else {
-            root.join(raw)
+            let Some((_, abs)) = crate::apfs::safe_rel_path(root, &rel) else {
+                return Err(SwapError::refused(format!(
+                    "target path \"{rel}\" escapes drive root or traverses a symlink"
+                )));
+            };
+            abs
         };
-        let found = if p.is_dir() {
+        let p_md = crate::ops::check_path_accessible(&p, &rel)?;
+        let found = if p_md.as_ref().is_some_and(|m| m.is_dir()) {
+            fs::read_dir(&p)
+                .map_err(|e| anyhow::Error::new(e).context(format!("cannot read directory {rel}")))?;
             stubs_under(&p, suffix)
         } else if p
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|n| n.ends_with(suffix))
+            .map(|n| crate::ops::strip_suffix_ci(n, suffix).is_some())
             .unwrap_or(false)
         {
             vec![p]
         } else {
-            vec![stub_path_for(&p, suffix)]
+            let sp = stub_path_for(&p, suffix);
+            if let Some(smd) = crate::ops::check_path_accessible(&sp, &rel)? {
+                if smd.file_type().is_symlink() {
+                    return Err(SwapError::refused(format!(
+                        "stub path for \"{rel}\" traverses a symlink (symlinks are refused)"
+                    )));
+                }
+            }
+            vec![sp]
         };
         for s in found {
             if seen.insert(s.clone()) {
@@ -3496,7 +3777,7 @@ pub(crate) fn collect_pull_stubs(root: &Path, cfg: &SwapConfig, targets: &[Strin
             }
         }
     }
-    stubs
+    Ok(stubs)
 }
 
 pub async fn run_pull(
@@ -3518,7 +3799,7 @@ pub async fn run_pull_with_ia_cap(
     let t0 = Instant::now();
     // Acquire shared reader lock (never blocks against background write.lock leases).
     let _read_lock = FileLock::try_shared(&cfg.state_dir_path(root).join("read.lock")).ok().flatten();
-    let stubs = collect_pull_stubs(root, cfg, targets);
+    let stubs = collect_pull_stubs(root, cfg, targets)?;
 
     if stubs.is_empty() {
         return Err(SwapError::refused(
@@ -3557,16 +3838,40 @@ pub async fn run_pull_with_ia_cap(
             .collect()
     };
 
+    let dp = Arc::new(crate::paths::DrivePaths::from_config(root, cfg));
     let mut need_bytes = 0u64;
     let mut seen_sha_floor: HashSet<String> = HashSet::new();
     let mut pack_counts_map: HashMap<String, usize> = HashMap::new();
     let mut primary_stubs: Vec<(PathBuf, Option<OffloadStub>)> =
         Vec::with_capacity(parsed_stubs.len());
     let mut dup_stubs_by_sha: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut dup_rel_paths: Vec<String> = Vec::new();
+    let mut dup_rel_paths: Vec<(PathBuf, String)> = Vec::new();
     let mut ia_probe_items: Vec<(String, String, u64, Option<String>)> = Vec::new();
     for (s, parsed_opt) in parsed_stubs {
         if let Some(parsed) = parsed_opt {
+            if let Err(why) = dp.validate_stub_restore_target(
+                cfg,
+                &s,
+                &parsed.path,
+                Some(&parsed.key),
+            ) {
+                let disp = s
+                    .strip_prefix(root)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| s.display().to_string());
+                return Err(SwapError::refused(format!(
+                    "refusing pull of invalid stub {disp}: {why}"
+                )));
+            }
+            if let Err(why) = check_stub_bucket_match(cfg, &parsed) {
+                let disp = s
+                    .strip_prefix(root)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| s.display().to_string());
+                return Err(SwapError::refused(format!(
+                    "refusing pull of foreign-bucket stub {disp}: {why}"
+                )));
+            }
             ia_probe_items.push((
                 parsed.key.clone(),
                 parsed.sha256.clone(),
@@ -3580,7 +3885,7 @@ pub async fn run_pull_with_ia_cap(
                 }
                 primary_stubs.push((s, Some(parsed)));
             } else {
-                dup_rel_paths.push(parsed.path);
+                dup_rel_paths.push((s.clone(), parsed.path));
                 dup_stubs_by_sha.entry(parsed.sha256).or_default().push(s);
             }
         } else {
@@ -3734,7 +4039,9 @@ pub async fn run_pull_with_ia_cap(
 
     // Fast batch path for whole-pack uncompressed pulls (demand > 8, > 16 MiB, or no range read):
     // download each distinct pack once, then extract all its members on an APFS-tuned rayon pool.
-    for rel in &dup_rel_paths {
+    // Every stub in `dup_rel_paths` and `primary_stubs` (with `Some`) already passed full
+    // `dp.validate_stub_restore_target` above, so parent directories are guaranteed safe.
+    for (_, rel) in &dup_rel_paths {
         ensure_parent_verified(rel, &mut verified_parents);
     }
     let supports_range = client.supports_range_read();
@@ -3767,6 +4074,9 @@ pub async fn run_pull_with_ia_cap(
             }
         }
         remaining_primary.push(stub_path);
+    }
+    for vp in &verified_parents {
+        dp.mark_verified_dir(vp.clone());
     }
 
     if !batch_pack_stubs.is_empty() {
@@ -3835,6 +4145,8 @@ pub async fn run_pull_with_ia_cap(
 
         if !extract_jobs.is_empty() {
             let root_c = root.to_path_buf();
+            let cfg_c = cfg_arc.clone();
+            let dp_c = dp.clone();
             let suffix = cfg.drive.stub_suffix.clone();
             let buf_b = cfg.hash.buffer_bytes.as_usize();
             let ts_c = fetch_ts.clone();
@@ -3849,6 +4161,8 @@ pub async fn run_pull_with_ia_cap(
                 )| {
                     pull_cached_pack_member(
                         &root_c,
+                        &cfg_c,
+                        &dp_c,
                         &suffix,
                         buf_b,
                         &ts_c,
@@ -3905,6 +4219,7 @@ pub async fn run_pull_with_ia_cap(
             };
             let cli = client.clone();
             let c = cfg_arc.clone();
+            let dp_t = dp.clone();
             let r = root_arc.clone();
             let wd = work_arc.clone();
             let pc = pack_cache.clone();
@@ -3912,7 +4227,7 @@ pub async fn run_pull_with_ia_cap(
             let pcnt = pack_counts.clone();
             let phints = pack_size_hints.clone();
             tasks.push(tokio::spawn(async move {
-                pull_one(&r, &c, &cli, &stub, &wd, &pc, &pl, &pcnt, &phints).await
+                pull_one(&r, &c, &dp_t, &cli, &stub, &wd, &pc, &pl, &pcnt, &phints).await
             }));
         }
         let Some((it, hrec, parent_opt)) = tasks.try_next().await? else {
@@ -3973,7 +4288,7 @@ pub async fn run_pull_with_ia_cap(
             if let Some(src_abs) = verified_source_by_sha.get(&sha) {
                 let src_attr = fs::symlink_metadata(src_abs)
                     .ok()
-                    .map(|m| (mtime_ns(&m), m.mode() & 0o7777));
+                    .map(|m| (mtime_ns(&m), m.mode() & 0o777));
                 for dst_stub in dup_list {
                     clone_jobs.push(CloneJob {
                         src_abs: src_abs.clone(),
@@ -3987,6 +4302,8 @@ pub async fn run_pull_with_ia_cap(
         }
         if !clone_jobs.is_empty() {
             let root_c = root.to_path_buf();
+            let cfg_c = cfg_arc.clone();
+            let dp_c = dp.clone();
             let suffix = cfg.drive.stub_suffix.clone();
             let buf_b = cfg.hash.buffer_bytes.as_usize();
             let ts_c = fetch_ts.clone();
@@ -3995,6 +4312,8 @@ pub async fn run_pull_with_ia_cap(
                 let run_one = |job: CloneJob| {
                     pull_clone_from_verified(
                         &root_c,
+                        &cfg_c,
+                        &dp_c,
                         &suffix,
                         buf_b,
                         &ts_c,
@@ -4042,6 +4361,7 @@ pub async fn run_pull_with_ia_cap(
                 let permit = fallback_sem.clone().acquire_owned().await?;
                 let cli = client.clone();
                 let c = cfg_arc.clone();
+                let dp_t = dp.clone();
                 let r = root_arc.clone();
                 let wd = work_arc.clone();
                 let pc = pack_cache.clone();
@@ -4050,7 +4370,7 @@ pub async fn run_pull_with_ia_cap(
                 let phints = pack_size_hints.clone();
                 fb_tasks.push(tokio::spawn(async move {
                     let _permit = permit;
-                    pull_one(&r, &c, &cli, &stub, &wd, &pc, &pl, &pcnt, &phints).await
+                    pull_one(&r, &c, &dp_t, &cli, &stub, &wd, &pc, &pl, &pcnt, &phints).await
                 }));
             }
             while let Some((it, hrec, parent_opt)) = fb_tasks.try_next().await? {
@@ -4156,6 +4476,8 @@ enum CachedPackSource {
 #[allow(clippy::too_many_arguments)]
 fn pull_cached_pack_member(
     root: &Path,
+    cfg: &SwapConfig,
+    dp: &crate::paths::DrivePaths,
     suffix: &str,
     buf_bytes: usize,
     updated_at: &str,
@@ -4177,12 +4499,13 @@ fn pull_cached_pack_member(
         Ok(l) => l,
         Err(_) => {
             if real_guess.is_file() {
+                let local_sha = crate::hash::sha256_path(&real_guess, 1 << 20).ok();
                 return (
                     PullItem {
                         path: rel_guess,
                         status: "present".into(),
                         bytes: fs::metadata(&real_guess).map(|m| m.len()).unwrap_or(0),
-                        sha256: None,
+                        sha256: local_sha,
                         detail: Some("already present on disk".into()),
                     },
                     None,
@@ -4192,7 +4515,7 @@ fn pull_cached_pack_member(
             }
             return (
                 PullItem {
-                    path: rel_guess,
+                    path: crate::error::redact_sensitive(&rel_guess),
                     status: "failed".into(),
                     bytes: 0,
                     sha256: None,
@@ -4247,20 +4570,47 @@ fn pull_cached_pack_member(
         }
     };
 
-    let Some((norm_rel, dest)) = safe_rel_path_cached(root, &s.path, verified_parents) else {
+    let (norm_rel, dest) = match dp.validate_stub_restore_target(
+        cfg,
+        stub_path,
+        &s.path,
+        Some(&s.key),
+    ) {
+            Ok(pair) => pair,
+            Err(why) => {
+                let stub_rel = stub_path
+                    .strip_prefix(root)
+                    .unwrap_or(stub_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return (
+                    PullItem {
+                        path: stub_rel,
+                        status: "failed".into(),
+                        bytes: 0,
+                        sha256: None,
+                        detail: Some(why.into()),
+                    },
+                    None,
+                    None,
+                    None,
+                );
+            }
+        };
+    if let Err(why) = check_stub_bucket_match(cfg, &s) {
         return (
             PullItem {
-                path: s.path,
+                path: norm_rel,
                 status: "failed".into(),
                 bytes: 0,
                 sha256: None,
-                detail: Some("stub path escapes drive root or traverses symlink".into()),
+                detail: Some(why),
             },
             None,
             None,
             None,
         );
-    };
+    }
     let (Some(off), Some(len)) = (s.pack_offset, s.pack_length) else {
         return (
             PullItem {
@@ -4429,11 +4779,12 @@ fn pull_cached_pack_member(
     let _ = fs::remove_file(stub_path);
     drop(stub_lock);
 
-    let md_opt = part_md.or_else(|| fs::symlink_metadata(&dest).ok());
+    let md_opt = fs::symlink_metadata(&dest).ok().or(part_md);
     let hrec = md_opt.map(|md| HashRecord {
         rel_path: norm_rel.clone(),
         size: md.size(),
         mtime_ns: mtime_ns(&md),
+        ctime_ns: ctime_ns(&md),
         ino: md.ino(),
         dev: md.dev(),
         sha256: s.sha256.clone(),
@@ -4461,6 +4812,8 @@ fn pull_cached_pack_member(
 #[allow(clippy::too_many_arguments)]
 fn pull_clone_from_verified(
     root: &Path,
+    cfg: &SwapConfig,
+    dp: &crate::paths::DrivePaths,
     suffix: &str,
     buf_bytes: usize,
     updated_at: &str,
@@ -4480,12 +4833,13 @@ fn pull_clone_from_verified(
         Ok(l) => l,
         Err(_) => {
             if real_guess.is_file() {
+                let local_sha = crate::hash::sha256_path(&real_guess, 1 << 20).ok();
                 return (
                     PullItem {
                         path: rel_guess,
                         status: "present".into(),
                         bytes: fs::metadata(&real_guess).map(|m| m.len()).unwrap_or(0),
-                        sha256: None,
+                        sha256: local_sha,
                         detail: Some("already present on disk".into()),
                     },
                     None,
@@ -4494,7 +4848,7 @@ fn pull_clone_from_verified(
             }
             return (
                 PullItem {
-                    path: rel_guess,
+                    path: crate::error::redact_sensitive(&rel_guess),
                     status: "failed".into(),
                     bytes: 0,
                     sha256: None,
@@ -4544,19 +4898,45 @@ fn pull_clone_from_verified(
             );
         }
     };
-    let Some((norm_rel, dest)) = safe_rel_path_cached(root, &s.path, verified_parents) else {
+    let (norm_rel, dest) = match dp.validate_stub_restore_target(
+        cfg,
+        stub_path,
+        &s.path,
+        Some(&s.key),
+    ) {
+        Ok(pair) => pair,
+        Err(why) => {
+            let stub_rel = stub_path
+                .strip_prefix(root)
+                .unwrap_or(stub_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            return (
+                PullItem {
+                    path: stub_rel,
+                    status: "failed".into(),
+                    bytes: 0,
+                    sha256: None,
+                    detail: Some(why.into()),
+                },
+                None,
+                None,
+            );
+        }
+    };
+    if let Err(why) = check_stub_bucket_match(cfg, &s) {
         return (
             PullItem {
-                path: s.path,
+                path: norm_rel,
                 status: "failed".into(),
                 bytes: 0,
                 sha256: None,
-                detail: Some("stub path escapes drive root or traverses symlink".into()),
+                detail: Some(why),
             },
             None,
             None,
         );
-    };
+    }
     if let Some(parent) = dest.parent() {
         if !verified_parents.contains(parent) {
             if let Err(e) = fs::create_dir_all(parent) {
@@ -4600,7 +4980,7 @@ fn pull_clone_from_verified(
     let (src_mtime_eq, src_mode_eq) = match (cloned_fast && cfg!(target_os = "macos"), src_attr) {
         (true, Some((sm, sp))) => (
             s.mtime_ns.map(|ns| ns == sm).unwrap_or(true),
-            s.mode.map(|m| (m & 0o7777) == sp).unwrap_or(true),
+            s.mode.map(|m| (m & 0o777) == sp).unwrap_or(true),
         ),
         _ => (false, false),
     };
@@ -4611,7 +4991,7 @@ fn pull_clone_from_verified(
     }
     if !src_mode_eq {
         if let Some(mode) = s.mode {
-            let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode & 0o7777));
+            let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode & 0o777));
         }
     }
     match place_file_no_clobber(&part, &dest) {
@@ -4687,6 +5067,7 @@ fn pull_clone_from_verified(
         rel_path: norm_rel.clone(),
         size: md.size(),
         mtime_ns: mtime_ns(&md),
+        ctime_ns: ctime_ns(&md),
         ino: md.ino(),
         dev: md.dev(),
         sha256: s.sha256.clone(),
@@ -4712,6 +5093,7 @@ fn pull_clone_from_verified(
 async fn pull_one(
     root: &Path,
     cfg: &SwapConfig,
+    dp: &crate::paths::DrivePaths,
     client: &RemoteClient,
     stub_path: &Path,
     work_dir: &Path,
@@ -4732,12 +5114,13 @@ async fn pull_one(
         Ok(l) => l,
         Err(_) => {
             if real_guess.is_file() {
+                let local_sha = crate::hash::sha256_path(&real_guess, 1 << 20).ok();
                 return (
                     PullItem {
                         path: rel_guess,
                         status: "present".into(),
                         bytes: fs::metadata(&real_guess).map(|m| m.len()).unwrap_or(0),
-                        sha256: None,
+                        sha256: local_sha,
                         detail: Some("already present on disk".into()),
                     },
                     None,
@@ -4746,7 +5129,7 @@ async fn pull_one(
             }
             return (
                 PullItem {
-                    path: rel_guess,
+                    path: crate::error::redact_sensitive(&rel_guess),
                     status: "failed".into(),
                     bytes: 0,
                     sha256: None,
@@ -4798,19 +5181,45 @@ async fn pull_one(
         }
     };
 
-    let Some((norm_rel, dest)) = safe_rel_path(root, &s.path) else {
+    let (norm_rel, dest) = match dp.validate_stub_restore_target(
+        cfg,
+        stub_path,
+        &s.path,
+        Some(&s.key),
+    ) {
+        Ok(pair) => pair,
+        Err(why) => {
+            let stub_rel = stub_path
+                .strip_prefix(root)
+                .unwrap_or(stub_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            return (
+                PullItem {
+                    path: stub_rel,
+                    status: "failed".into(),
+                    bytes: 0,
+                    sha256: None,
+                    detail: Some(why.into()),
+                },
+                None,
+                None,
+            );
+        }
+    };
+    if let Err(why) = check_stub_bucket_match(cfg, &s) {
         return (
             PullItem {
-                path: s.path,
+                path: norm_rel,
                 status: "failed".into(),
                 bytes: 0,
                 sha256: None,
-                detail: Some("stub path escapes drive root or traverses symlink".into()),
+                detail: Some(why),
             },
             None,
             None,
         );
-    };
+    }
 
     if dest.is_file() {
         let ok_sha = crate::hash::sha256_path(&dest, cfg.hash.buffer_bytes.as_usize())
@@ -5043,7 +5452,7 @@ async fn pull_one(
         let _ = set_mtime_ns(&part, ns);
     }
     if let Some(mode) = s.mode {
-        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode & 0o7777));
+        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode & 0o777));
     }
     match place_file_no_clobber(&part, &dest) {
         Ok(true) => {}
@@ -5102,6 +5511,7 @@ async fn pull_one(
         rel_path: norm_rel.clone(),
         size: md.size(),
         mtime_ns: mtime_ns(&md),
+        ctime_ns: ctime_ns(&md),
         ino: md.ino(),
         dev: md.dev(),
         sha256: s.sha256.clone(),
@@ -5161,6 +5571,20 @@ pub async fn run_verify(
 ) -> Result<VerifyReport> {
     let t0 = Instant::now();
     let norm_targets = normalize_targets(root, targets)?;
+    for t in &norm_targets {
+        if t == "." {
+            continue;
+        }
+        let abs = root.join(t);
+        let stub_abs = stub_path_for(&abs, &cfg.drive.stub_suffix);
+        let abs_md = crate::ops::check_path_accessible(&abs, t)?;
+        let stub_md = crate::ops::check_path_accessible(&stub_abs, t)?;
+        if abs_md.is_none() && stub_md.is_none() {
+            return Err(SwapError::missing(format!(
+                "no file, directory, or stub at {t}"
+            )));
+        }
+    }
     let scan = scan_drive_targets(root, cfg, &norm_targets, check_faststart, true, 0)?;
     let mut all_ignore = cfg.scan.ignore_stub_globs.clone();
     all_ignore.extend_from_slice(extra_ignore_globs);
@@ -5173,10 +5597,12 @@ pub async fn run_verify(
         .filter(|st| {
             let in_target = norm_targets.is_empty()
                 || norm_targets.iter().any(|t| {
+                    let t_low = t.to_ascii_lowercase();
+                    let tr_low = st.target_rel.to_ascii_lowercase();
                     t == "."
-                        || st.target_rel == *t
-                        || st.rel_path == *t
-                        || st.target_rel.starts_with(&format!("{t}/"))
+                        || tr_low == t_low
+                        || st.rel_path.eq_ignore_ascii_case(t)
+                        || tr_low.starts_with(&format!("{t_low}/"))
                 });
             if !in_target {
                 return false;
@@ -5210,29 +5636,69 @@ pub async fn run_verify(
         (HashMap::new(), HashMap::new())
     };
 
-    let mut stubs_ok = 0usize;
-    let mut stubs_relocated = Vec::new();
-    let mut stubs_bad = Vec::new();
-    for st in &stubs {
+    let dp = crate::paths::DrivePaths::from_config(root, cfg);
+    enum StubLocalCheck {
+        Ok,
+        Relocated(RefusedRow),
+        Bad(RefusedRow),
+    }
+    let check_one = |st: &crate::scan::ScannedStub| -> StubLocalCheck {
         let Some(ref s) = st.stub else {
-            stubs_bad.push(RefusedRow {
+            return StubLocalCheck::Bad(RefusedRow {
                 path: st.rel_path.clone(),
                 why: "unreadable or missing required v1 stub fields".into(),
             });
-            continue;
         };
-        if s.path != st.target_rel {
+        let stub_abs = root.join(&st.rel_path);
+        if let Err(why) = dp.validate_stub_restore_target(cfg, &stub_abs, &s.path, Some(&s.key)) {
+            let is_pure_relocation =
+                why == "stub internal path does not match stub location (refusing redirected restore)";
             let row = RefusedRow {
                 path: st.rel_path.clone(),
-                why: format!("stub path {:?} != expected {:?}", s.path, st.target_rel),
+                why: if is_pure_relocation {
+                    format!("stub path {:?} != expected {:?}", s.path, st.target_rel)
+                } else {
+                    why.into()
+                },
             };
-            if warn_relocated {
-                stubs_relocated.push(row);
+            return if warn_relocated && is_pure_relocation {
+                StubLocalCheck::Relocated(row)
             } else {
-                stubs_bad.push(row);
-            }
-            continue;
+                StubLocalCheck::Bad(row)
+            };
         }
+        if let Err(why) = check_stub_bucket_match(cfg, s) {
+            return StubLocalCheck::Bad(RefusedRow {
+                path: st.rel_path.clone(),
+                why,
+            });
+        }
+        StubLocalCheck::Ok
+    };
+
+    let local_checks: Vec<StubLocalCheck> = if stubs.len() >= 64 {
+        let workers = cfg.effective_workers(cfg.hash.parallel_workers);
+        crate::paths::shared_rayon_pool(workers)?
+            .install(|| stubs.par_iter().map(check_one).collect())
+    } else {
+        stubs.iter().map(check_one).collect()
+    };
+
+    let mut stubs_ok = 0usize;
+    let mut stubs_relocated = Vec::new();
+    let mut stubs_bad = Vec::new();
+    for (st, chk) in stubs.iter().zip(local_checks) {
+        let s = match chk {
+            StubLocalCheck::Ok => st.stub.as_ref().expect("checked ok"),
+            StubLocalCheck::Relocated(row) => {
+                stubs_relocated.push(row);
+                continue;
+            }
+            StubLocalCheck::Bad(row) => {
+                stubs_bad.push(row);
+                continue;
+            }
+        };
         if let Some(ref cli) = client {
             if let Some(err) = remote_errs.get(&s.key) {
                 stubs_bad.push(RefusedRow {
@@ -5345,11 +5811,46 @@ pub async fn run_verify(
     })
 }
 
+pub(crate) fn forged_stub_refusal(rep: &VerifyReport) -> Option<String> {
+    let forged: Vec<String> = rep
+        .stubs_bad
+        .iter()
+        .filter(|b| {
+            b.why.starts_with("stub path ")
+                || b.why.starts_with("stub key ")
+                || b.why.contains("escapes drive root")
+                || b.why.contains("protected control/metadata")
+                || b.why.contains("symlinks are refused")
+                || b.why.contains("refusing redirected restore")
+        })
+        .take(10)
+        .map(|b| format!("{} ({})", b.path, b.why))
+        .collect();
+    if forged.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "verify refused {} forged/redirected stub(s): {}",
+            forged.len(),
+            forged.join("; ")
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum ManifestFormat {
     Standard,
     #[value(alias = "clips")]
     MediaCatalog,
+}
+
+impl ManifestFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::MediaCatalog => "media-catalog",
+        }
+    }
 }
 
 /// Export a zero-LIST JSON manifest merging the local SQLite `remote_index` with on-disk `.offloaded` stubs.
@@ -5373,32 +5874,81 @@ pub fn resolve_remote_key_and_profile(
     cfg: &SwapConfig,
     target: &str,
 ) -> Result<(String, Option<String>)> {
-    let as_path = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
-    } else {
-        root.join(target)
-    };
-    if as_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|n| n.ends_with(&cfg.drive.stub_suffix))
-        .unwrap_or(false)
-    {
-        if let Some(s) = OffloadStub::read(&as_path) {
-            return Ok((s.key, s.gdrive_profile));
-        }
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed.contains('\0') {
+        return Err(SwapError::invalid_arg(
+            "url target must be a non-empty relative path or object key",
+        ));
     }
-    let cand_stub = stub_path_for(&as_path, &cfg.drive.stub_suffix);
-    if let Some(s) = OffloadStub::read(&cand_stub) {
-        return Ok((s.key, s.gdrive_profile));
+    let norm = normalize_targets(root, &[trimmed.to_string()])?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if norm.is_empty() || norm == "." {
+        return Err(SwapError::invalid_arg(
+            "url target must name a file or object key inside the drive root",
+        ));
+    }
+    let suffix = &cfg.drive.stub_suffix;
+    let abs = root.join(&norm);
+    let stub_cand = if crate::ops::strip_suffix_ci(&norm, suffix).is_some() {
+        Some(abs.clone())
+    } else {
+        let sp = stub_path_for(&abs, suffix);
+        sp.exists().then_some(sp)
+    };
+    if let Some(stub_abs) = stub_cand {
+        if let Ok(md) = fs::symlink_metadata(&stub_abs) {
+            if md.file_type().is_symlink() {
+                return Err(SwapError::refused(
+                    "stub path is a symlink (symlinks are refused)",
+                ));
+            }
+            if md.is_file() {
+                let s = OffloadStub::read(&stub_abs).ok_or_else(|| {
+                    SwapError::refused(format!("unreadable or invalid stub at {}", stub_abs.display()))
+                })?;
+                if let Err(why) = validate_stub_restore_target(
+                    root,
+                    Some(cfg),
+                    suffix,
+                    &stub_abs,
+                    &s.path,
+                    Some(&s.key),
+                    None,
+                ) {
+                    return Err(SwapError::refused(why));
+                }
+                return Ok((s.key, s.gdrive_profile));
+            }
+        }
     }
     if let Some(db) = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))? {
-        let norm = target.trim_start_matches("./");
-        if let Some((key, prof)) = db.find_remote_key_and_profile_by_path_or_key(norm)? {
-            return Ok((key, prof));
+        if db.remote_matches_backend(&cfg.backend_identity_key(root)) {
+            if let Some((key, prof)) = db.find_remote_key_and_profile_by_path_or_key(&norm)? {
+                let valid_key = crate::archive::validate_strict_remote_key(&key)?;
+                return Ok((valid_key, prof));
+            }
         }
     }
-    Ok((target.trim_start_matches('/').to_string(), None))
+    let valid_key = crate::archive::validate_strict_remote_key(&norm)?;
+    Ok((valid_key, None))
+}
+
+fn xml_escape(s: &str) -> String {
+    let clean = crate::error::escape_path_controls(s);
+    let mut out = String::with_capacity(clean.len());
+    for c in clean.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn render_launchd_plist(cfg: &SwapConfig, cfg_path: &Path, bin_path: &Path) -> String {
@@ -5438,36 +5988,97 @@ pub fn render_launchd_plist(cfg: &SwapConfig, cfg_path: &Path, bin_path: &Path) 
 </dict>
 </plist>
 "#,
-        label = cfg.schedule.launchd_label,
-        bin = bin_path.display(),
-        cfg = cfg_path.display(),
+        label = xml_escape(&cfg.schedule.launchd_label),
+        bin = xml_escape(&bin_path.display().to_string()),
+        cfg = xml_escape(&cfg_path.display().to_string()),
         interval = cfg.schedule.interval_seconds,
         run_at_load = if cfg.schedule.run_at_load { "true" } else { "false" },
-        log = log_out.display(),
+        log = xml_escape(&log_out.display().to_string()),
     )
 }
 
 pub(crate) fn normalize_targets(root: &Path, raw: &[String]) -> Result<Vec<String>> {
+    use std::path::Component;
+    let root_can = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out = Vec::with_capacity(raw.len());
     for t in raw {
         if t == "." || t.is_empty() {
             out.push(".".to_string());
             continue;
         }
+        if crate::apfs::has_invalid_rel_chars(t) {
+            return Err(SwapError::refused(format!(
+                "target path {t:?} contains backslashes or control characters which are refused"
+            )));
+        }
+        if crate::apfs::has_invalid_root_colon_prefix(t) {
+            return Err(SwapError::refused(format!(
+                "target path {t:?} uses an invalid drive-letter or colon prefix (pass a path relative to the drive root)"
+            )));
+        }
         let p = Path::new(t);
         let rel = if p.is_absolute() {
             let can = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             can.strip_prefix(root)
-                .with_context(|| format!("target {} is outside drive root {}", t, root.display()))?
+                .or_else(|_| can.strip_prefix(&root_can))
+                .map_err(|_| {
+                    SwapError::refused(format!(
+                        "target path {t:?} is outside drive root (pass a path relative to the drive root)"
+                    ))
+                })?
                 .to_string_lossy()
                 .replace('\\', "/")
         } else {
-            t.trim_start_matches("./").trim_end_matches('/').replace('\\', "/")
+            let mut parts: Vec<String> = Vec::new();
+            for comp in p.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => {
+                        let s = seg.to_string_lossy().into_owned();
+                        if !s.is_empty() {
+                            parts.push(s);
+                        }
+                    }
+                    Component::ParentDir => {
+                        return Err(SwapError::refused(format!(
+                            "target path {t:?} escapes drive root ('..' is refused)"
+                        )));
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(SwapError::refused(format!(
+                            "target path {t:?} is outside drive root (pass a path relative to the drive root)"
+                        )));
+                    }
+                }
+            }
+            parts.join("/")
         };
+        if crate::apfs::has_invalid_root_colon_prefix(&rel)
+            || crate::apfs::has_invalid_rel_chars(&rel)
+        {
+            return Err(SwapError::refused(format!(
+                "target path {t:?} uses an invalid drive-letter, colon prefix, backslash, or control character"
+            )));
+        }
         if rel.is_empty() {
             out.push(".".to_string());
         } else {
-            out.push(rel);
+            // Refuse explicit targets that traverse or name a symlink under `root`.
+            let mut cur = root.to_path_buf();
+            for seg in rel.split('/') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                cur.push(seg);
+                if let Ok(md) = fs::symlink_metadata(&cur) {
+                    if md.file_type().is_symlink() {
+                        return Err(SwapError::refused(format!(
+                            "target path {t:?} traverses a symlink (symlinks are refused)"
+                        )));
+                    }
+                }
+            }
+            out.push(crate::apfs::canonical_rel_under_root(root, &rel));
         }
     }
     Ok(out)

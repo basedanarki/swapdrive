@@ -179,7 +179,7 @@ pub fn stub_path_for(real_path: &Path, suffix: &str) -> PathBuf {
 
 pub fn real_path_from_stub(stub_path: &Path, suffix: &str) -> Option<PathBuf> {
     let name = stub_path.file_name()?.to_str()?;
-    let stripped = name.strip_suffix(suffix)?;
+    let stripped = crate::ops::strip_suffix_ci(name, suffix)?;
     if stripped.is_empty() {
         return None;
     }

@@ -1,14 +1,16 @@
 use crate::apfs::{
-    accounted_bytes, ctime_secs, is_mount_point_fast, list_mount_points_nowait, mtime_ns,
+    accounted_bytes, ctime_ns, ctime_secs, is_mount_point_fast, list_mount_points_nowait, mtime_ns,
 };
 #[cfg(target_os = "macos")]
 use crate::apfs::{accounted_bytes_from_raw, read_dir_bulk_apfs, BulkObjKind};
-use crate::config::{ApfsAccounting, SwapConfig};
+use crate::config::{
+    ApfsAccounting, SecretNameMatcher, SwapConfig, VolatileNameMatcher,
+};
+use crate::paths::{rel_eq_or_within_ci, shared_rayon_pool, DrivePaths};
 use crate::stub::OffloadStub;
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -26,6 +28,7 @@ pub struct ScannedFile {
     pub logical_bytes: u64,
     pub mtime_ns: i64,
     pub mtime_secs: i64,
+    pub ctime_ns: i64,
     pub ctime_secs: i64,
     pub ino: u64,
     pub dev: u64,
@@ -80,6 +83,7 @@ pub struct ScanReport {
     pub clone_shared_files: u64,
     pub excluded: ExclusionCounts,
     pub excluded_examples: Vec<String>,
+    pub unreadable_dirs: Vec<(String, String)>,
     pub top_dirs: Vec<DirUsage>,
     pub elapsed_ms: f64,
 }
@@ -91,12 +95,12 @@ struct SharedCtx {
     same_fs: bool,
     prune_mounts: bool,
     mounted_paths: HashSet<PathBuf>,
-    excluded_parent_dirs: HashSet<PathBuf>,
+    drive_paths: DrivePaths,
+    excluded_parent_rels: HashSet<String>,
     always_check_exclusions: bool,
     accounting: ApfsAccounting,
     tiny_fallback: u64,
     dir_names_out: HashSet<String>,
-    abs_paths_out: Vec<PathBuf>,
     rel_paths_out: Vec<String>,
     glob_out: GlobSet,
     has_glob_out: bool,
@@ -104,8 +108,8 @@ struct SharedCtx {
     skip_dotfiles: bool,
     browser_leaf_markers: HashSet<String>,
     browser_nested_markers: Vec<(String, String)>,
-    secret_re: Regex,
-    volatile_re: Regex,
+    secret_matcher: SecretNameMatcher,
+    volatile_matcher: VolatileNameMatcher,
     collect_files: bool,
     parse_stubs: bool,
 
@@ -128,6 +132,7 @@ struct SharedCtx {
     clone_shared_files: AtomicU64,
 
     examples: Mutex<Vec<String>>,
+    unreadable_dirs: Mutex<Vec<(String, String)>>,
     files: Mutex<Vec<ScannedFile>>,
     stubs: Mutex<Vec<ScannedStub>>,
     dir_buckets: Mutex<BTreeMap<String, (u64, u64, u64, u64)>>,
@@ -137,25 +142,36 @@ impl SharedCtx {
     fn note_example(&self, rel: &str) {
         if let Ok(mut g) = self.examples.lock() {
             if g.len() < 50 {
-                g.push(rel.to_string());
+                g.push(crate::error::escape_path_controls(rel));
             }
         }
     }
 
-    fn is_excluded_path(&self, abs: &Path, rel: &str) -> bool {
-        if self
-            .abs_paths_out
-            .iter()
-            .any(|p| abs == p || abs.starts_with(p))
-        {
+    #[inline]
+    fn is_excluded_rel(&self, rel: &str) -> bool {
+        if self.drive_paths.is_scan_excluded_rel(rel) {
             return true;
         }
         self.rel_paths_out
             .iter()
-            .any(|p| {
-                let bare = p.trim_end_matches('/');
-                rel == bare || rel.starts_with(p.as_str())
-            })
+            .any(|p| rel_eq_or_within_ci(rel, p))
+    }
+
+    #[inline]
+    fn dir_needs_exclusions(&self, dir_rel: &str) -> bool {
+        if self.always_check_exclusions {
+            return true;
+        }
+        if dir_rel.is_empty() {
+            return self.excluded_parent_rels.contains("");
+        }
+        self.excluded_parent_rels
+            .contains(&dir_rel.to_ascii_lowercase())
+    }
+
+    #[inline]
+    fn matches_secret_file(&self, dir_rel: &str, name: &str) -> bool {
+        self.secret_matcher.is_match_file(dir_rel, name)
     }
 
     fn bucket_key(&self, rel: &str) -> String {
@@ -262,18 +278,14 @@ pub fn scan_drive_targets(
     }
     let root_dev = root_md.dev();
 
+    let drive_paths = DrivePaths::from_config(root, cfg);
     let rel_paths_out: Vec<String> = cfg
         .scan
         .exclude_paths
         .iter()
-        .map(|s| s.trim_start_matches("./").trim_end_matches('/').to_string())
+        .map(|s| s.trim_start_matches("./").trim_end_matches('/').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .map(|s| format!("{s}/"))
         .collect();
-    let mut abs_paths_out = cfg.hardcoded_exclude_abs(root);
-    for rp in &rel_paths_out {
-        abs_paths_out.push(root.join(rp.trim_end_matches('/')));
-    }
 
     let mut mounted_paths = if cfg.scan.prune_mount_points {
         list_mount_points_nowait()
@@ -283,17 +295,29 @@ pub fn scan_drive_targets(
     // Never prune the scan root itself (e.g. if scanning a volume root).
     mounted_paths.remove(&scan_root);
     mounted_paths.remove(root);
+    mounted_paths.remove(&drive_paths.root_canon);
 
-    let mut excluded_parent_dirs: HashSet<PathBuf> = HashSet::new();
-    for p in &abs_paths_out {
-        if let Some(parent) = p.parent() {
-            excluded_parent_dirs.insert(parent.to_path_buf());
+    let mut excluded_parent_rels: HashSet<String> = drive_paths.control_parent_rels.clone();
+    for rp in &rel_paths_out {
+        if let Some((parent, _)) = rp.rsplit_once('/') {
+            excluded_parent_rels.insert(parent.to_string());
+        } else {
+            excluded_parent_rels.insert(String::new());
         }
     }
     if cfg.scan.prune_mount_points {
-        for p in &mounted_paths {
-            if let Some(parent) = p.parent() {
-                excluded_parent_dirs.insert(parent.to_path_buf());
+        for mp in &mounted_paths {
+            let rel_opt = mp
+                .strip_prefix(&drive_paths.root_canon)
+                .or_else(|_| mp.strip_prefix(root))
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/").to_ascii_lowercase());
+            if let Some(mrel) = rel_opt {
+                if let Some((parent, _)) = mrel.rsplit_once('/') {
+                    excluded_parent_rels.insert(parent.to_string());
+                } else {
+                    excluded_parent_rels.insert(String::new());
+                }
             }
         }
     }
@@ -320,10 +344,12 @@ pub fn scan_drive_targets(
         .trim_matches('/')
         .replace('\\', "/");
     let has_glob_out = !cfg.scan.exclude_globs.is_empty();
-    let always_check_exclusions = abs_paths_out
-        .iter()
-        .any(|p| scan_root == *p || scan_root.starts_with(p));
-
+    let always_check_exclusions = drive_paths.root_inside_control
+        || (!scan_base_prefix.is_empty()
+            && (drive_paths.is_control_rel(&scan_base_prefix)
+                || rel_paths_out
+                    .iter()
+                    .any(|p| rel_eq_or_within_ci(&scan_base_prefix, p))));
     let ctx = SharedCtx {
         scan_base_prefix: scan_base_prefix.clone(),
         root_dev,
@@ -331,12 +357,17 @@ pub fn scan_drive_targets(
         same_fs: cfg.scan.same_filesystem_only,
         prune_mounts: cfg.scan.prune_mount_points,
         mounted_paths,
-        excluded_parent_dirs,
+        drive_paths,
+        excluded_parent_rels,
         always_check_exclusions,
         accounting: cfg.scan.apfs_accounting,
         tiny_fallback: cfg.scan.tiny_file_delayed_alloc_bytes.as_u64(),
-        dir_names_out: cfg.scan.exclude_dir_names.iter().cloned().collect(),
-        abs_paths_out,
+        dir_names_out: cfg
+            .scan
+            .exclude_dir_names
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect(),
         rel_paths_out,
         glob_out: build_globset(&cfg.scan.exclude_globs)?,
         has_glob_out,
@@ -353,8 +384,8 @@ pub fn scan_drive_targets(
         skip_dotfiles: cfg.scan.skip_dotfiles,
         browser_leaf_markers,
         browser_nested_markers,
-        secret_re: Regex::new(&cfg.scan.secret_name_regex)?,
-        volatile_re: Regex::new(&cfg.scan.volatile_name_regex)?,
+        secret_matcher: SecretNameMatcher::compile(&cfg.scan.secret_name_regex)?,
+        volatile_matcher: VolatileNameMatcher::compile(&cfg.scan.volatile_name_regex)?,
         collect_files,
         parse_stubs,
         c_dir_name: AtomicU64::new(0),
@@ -374,15 +405,14 @@ pub fn scan_drive_targets(
         total_logical: AtomicU64::new(0),
         clone_shared_files: AtomicU64::new(0),
         examples: Mutex::new(Vec::new()),
+        unreadable_dirs: Mutex::new(Vec::new()),
         files: Mutex::new(Vec::new()),
         stubs: Mutex::new(Vec::new()),
         dir_buckets: Mutex::new(BTreeMap::new()),
     };
 
     let threads = cfg.effective_walk_threads();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()?;
+    let pool = shared_rayon_pool(threads)?;
     let full_scan = norm_targets.is_empty() || norm_targets.iter().any(|t| t == ".");
     if full_scan {
         pool.install(|| walk_dir_par(&ctx, &scan_root, &scan_base_prefix, true));
@@ -401,21 +431,56 @@ pub fn scan_drive_targets(
             }
             roots_to_scan.push(t);
         }
+        let target_read_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         pool.install(|| {
             roots_to_scan.par_iter().for_each(|rel_t| {
                 let abs = root.join(rel_t);
                 if !abs.starts_with(&scan_root) && abs != scan_root {
                     return;
                 }
-                if ctx.is_excluded_path(&abs, rel_t) || ctx.glob_out.is_match(rel_t) {
+                if crate::apfs::has_invalid_root_colon_prefix(rel_t)
+                    || crate::apfs::has_invalid_rel_chars(rel_t)
+                {
+                    ctx.c_path.fetch_add(1, Ordering::Relaxed);
+                    ctx.note_example(rel_t);
                     return;
                 }
+                if ctx.is_excluded_rel(rel_t) || ctx.glob_out.is_match(rel_t) {
+                    return;
+                }
+                let segs: Vec<&str> = rel_t.split('/').collect();
+                if segs.len() > 1
+                    && segs[..segs.len() - 1]
+                        .iter()
+                        .any(|s| ctx.dir_names_out.contains(&s.to_ascii_lowercase()))
+                {
+                    ctx.c_dir_name.fetch_add(1, Ordering::Relaxed);
+                    ctx.note_example(rel_t);
+                    return;
+                }
+                let root_can_local = &ctx.drive_paths.root_canon;
+                let on_disk_rel = |p: &Path, fallback: &str| -> String {
+                    p.canonicalize()
+                        .ok()
+                        .and_then(|c| {
+                            c.strip_prefix(root_can_local)
+                                .or_else(|_| c.strip_prefix(root))
+                                .ok()
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| fallback.to_string())
+                };
                 let Ok(md) = fs::symlink_metadata(&abs) else {
                     // Check for companion `<target><stub_suffix>` when verifying a single offloaded path.
                     let stub_abs = crate::stub::stub_path_for(&abs, &ctx.stub_suffix);
                     if let Ok(smd) = fs::symlink_metadata(&stub_abs) {
                         if smd.is_file() && !smd.file_type().is_symlink() {
-                            let srel = format!("{rel_t}{}", ctx.stub_suffix);
+                            let srel_fb = format!("{rel_t}{}", ctx.stub_suffix);
+                            let srel = on_disk_rel(&stub_abs, &srel_fb);
+                            let target_rel = crate::ops::strip_suffix_ci(&srel, &ctx.stub_suffix)
+                                .unwrap_or(rel_t)
+                                .to_string();
                             let parsed = if ctx.parse_stubs {
                                 OffloadStub::read(&stub_abs)
                             } else {
@@ -423,7 +488,7 @@ pub fn scan_drive_targets(
                             };
                             ctx.stubs.lock().unwrap().push(ScannedStub {
                                 rel_path: srel,
-                                target_rel: rel_t.clone(),
+                                target_rel,
                                 stub: parsed,
                             });
                         }
@@ -434,17 +499,40 @@ pub fn scan_drive_targets(
                     ctx.c_symlink.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+                if md.is_dir()
+                    && segs
+                        .iter()
+                        .any(|s| ctx.dir_names_out.contains(&s.to_ascii_lowercase()))
+                {
+                    ctx.c_dir_name.fetch_add(1, Ordering::Relaxed);
+                    ctx.note_example(rel_t);
+                    return;
+                }
                 if ctx.same_fs && md.dev() != ctx.root_dev {
                     ctx.c_mount.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 if md.is_dir() {
+                    if let Err(e) = fs::read_dir(&abs) {
+                        let mut slot = target_read_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(
+                                anyhow::Error::new(e)
+                                    .context(format!("cannot read directory {rel_t}")),
+                            );
+                        }
+                        return;
+                    }
                     walk_dir_par(&ctx, &abs, rel_t, true);
                 } else if md.is_file() {
-                    record_single_file(&ctx, abs, rel_t.clone(), md);
+                    let disk_rel = on_disk_rel(&abs, rel_t);
+                    record_single_file(&ctx, abs, disk_rel, md);
                 }
             });
         });
+        if let Some(err) = target_read_err.into_inner().unwrap() {
+            return Err(err);
+        }
     }
 
     let mut files = ctx.files.into_inner().unwrap();
@@ -524,6 +612,9 @@ pub fn scan_drive_targets(
     let mut examples = ctx.examples.into_inner().unwrap();
     examples.sort();
     examples.dedup();
+    let mut unreadable_dirs = ctx.unreadable_dirs.into_inner().unwrap();
+    unreadable_dirs.sort();
+    unreadable_dirs.dedup();
 
     Ok(ScanReport {
         files,
@@ -552,18 +643,28 @@ pub fn scan_drive_targets(
             unreadable: ctx.c_unreadable.load(Ordering::Relaxed),
         },
         excluded_examples: examples,
+        unreadable_dirs,
         top_dirs,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
 
 fn record_single_file(ctx: &SharedCtx, path: PathBuf, rel: String, md: fs::Metadata) {
+    if crate::apfs::has_invalid_root_colon_prefix(&rel)
+        || crate::apfs::has_invalid_rel_chars(&rel)
+    {
+        ctx.c_path.fetch_add(1, Ordering::Relaxed);
+        ctx.note_example(&rel);
+        return;
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    if let Some(target_rel) = rel.strip_suffix(&ctx.stub_suffix).map(str::to_string) {
+    if let Some(target_rel) =
+        crate::ops::strip_suffix_ci(&rel, &ctx.stub_suffix).map(str::to_string)
+    {
         let parsed = if ctx.parse_stubs {
             OffloadStub::read(&path)
         } else {
@@ -574,6 +675,11 @@ fn record_single_file(ctx: &SharedCtx, path: PathBuf, rel: String, md: fs::Metad
             target_rel,
             stub: parsed,
         });
+        return;
+    }
+    if ctx.secret_matcher.is_match_path(&rel) {
+        ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+        ctx.note_example(&rel);
         return;
     }
     if ctx.skip_dotfiles && name.starts_with('.') {
@@ -587,12 +693,7 @@ fn record_single_file(ctx: &SharedCtx, path: PathBuf, rel: String, md: fs::Metad
             return;
         }
     }
-    if ctx.secret_re.is_match(&name) {
-        ctx.c_secret.fetch_add(1, Ordering::Relaxed);
-        ctx.note_example(&rel);
-        return;
-    }
-    if ctx.volatile_re.is_match(&name) {
+    if ctx.volatile_matcher.is_match(&name) {
         ctx.c_volatile.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -621,6 +722,7 @@ fn record_single_file(ctx: &SharedCtx, path: PathBuf, rel: String, md: fs::Metad
             logical_bytes: log_b,
             mtime_ns: mtime_ns(&md),
             mtime_secs: md.mtime(),
+            ctime_ns: ctime_ns(&md),
             ctime_secs: ctime_secs(&md),
             ino: md.ino(),
             dev: md.dev(),
@@ -693,9 +795,19 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
             ctx.collect_files,
             ctx.tiny_fallback,
         ) {
-            let Ok(entries) = bulk_res else {
-                ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
-                return;
+            let entries = match bulk_res {
+                Ok(e) => e,
+                Err(errno) => {
+                    ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
+                    let label = if dir_rel.is_empty() {
+                        ".".to_string()
+                    } else {
+                        crate::error::escape_path_controls(dir_rel)
+                    };
+                    let err_msg = std::io::Error::from_raw_os_error(errno).to_string();
+                    ctx.unreadable_dirs.lock().unwrap().push((label, err_msg));
+                    return;
+                }
             };
 
             if !is_root
@@ -731,8 +843,7 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                 }
             }
 
-            let check_exclusions =
-                ctx.always_check_exclusions || ctx.excluded_parent_dirs.contains(dir);
+            let check_exclusions = ctx.dir_needs_exclusions(dir_rel);
             let check_globs = ctx.has_glob_out;
 
             let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
@@ -755,15 +866,22 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                 let name_cow = entry.name.to_string_lossy();
                 let name = name_cow.as_ref();
 
+                if (dir_rel.is_empty() && crate::apfs::has_invalid_root_colon_prefix(name))
+                    || crate::apfs::has_invalid_rel_chars(name)
+                {
+                    ctx.c_path.fetch_add(1, Ordering::Relaxed);
+                    ctx.note_example(name);
+                    continue;
+                }
+
                 if check_exclusions {
-                    let path = dir.join(&entry.name);
                     let rel = join_rel(dir_rel, name);
-                    if ctx.prune_mounts && ctx.mounted_paths.contains(&path) {
+                    if ctx.prune_mounts && ctx.mounted_paths.contains(&dir.join(&entry.name)) {
                         ctx.c_mount.fetch_add(1, Ordering::Relaxed);
                         ctx.note_example(&rel);
                         continue;
                     }
-                    if ctx.is_excluded_path(&path, &rel) {
+                    if ctx.is_excluded_rel(&rel) {
                         ctx.c_path.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -785,11 +903,17 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                         continue;
                     }
                     BulkObjKind::Dir => {
+                        if ctx.secret_matcher.is_match_file("", name) {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
                         if ctx.skip_dotfiles && name.starts_with('.') {
                             ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        if ctx.dir_names_out.contains(name) {
+                        if ctx.dir_names_out.contains(&name.to_ascii_lowercase()) {
                             ctx.c_dir_name.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -798,12 +922,6 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                         {
                             let rel = join_rel(dir_rel, name);
                             ctx.c_mount.fetch_add(1, Ordering::Relaxed);
-                            ctx.note_example(&rel);
-                            continue;
-                        }
-                        if ctx.secret_re.is_match(name) {
-                            let rel = join_rel(dir_rel, name);
-                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
                             ctx.note_example(&rel);
                             continue;
                         }
@@ -821,11 +939,11 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                             ctx.c_mount.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        if name.ends_with(&ctx.stub_suffix) {
+                        if crate::ops::strip_suffix_ci(name, &ctx.stub_suffix).is_some() {
                             let path = dir.join(&entry.name);
                             let rel = join_rel(dir_rel, name);
                             if let Some(target_rel) =
-                                rel.strip_suffix(&ctx.stub_suffix).map(str::to_string)
+                                crate::ops::strip_suffix_ci(&rel, &ctx.stub_suffix).map(str::to_string)
                             {
                                 let parsed = if ctx.parse_stubs {
                                     OffloadStub::read_regular_known_size(&path, entry.logical_bytes)
@@ -840,6 +958,12 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                                 continue;
                             }
                         }
+                        if ctx.matches_secret_file(dir_rel, name) {
+                            let rel = join_rel(dir_rel, name);
+                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+                            ctx.note_example(&rel);
+                            continue;
+                        }
                         if ctx.skip_dotfiles && name.starts_with('.') {
                             ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -851,13 +975,7 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                                 continue;
                             }
                         }
-                        if ctx.secret_re.is_match(name) {
-                            let rel = join_rel(dir_rel, name);
-                            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
-                            ctx.note_example(&rel);
-                            continue;
-                        }
-                        if ctx.volatile_re.is_match(name) {
+                        if ctx.volatile_matcher.is_match(name) {
                             ctx.c_volatile.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -885,6 +1003,7 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
                                 logical_bytes: log_b,
                                 mtime_ns: entry.mtime_ns,
                                 mtime_secs: entry.mtime_secs,
+                                ctime_ns: entry.ctime_ns,
                                 ctime_secs: entry.ctime_secs,
                                 ino: entry.ino,
                                 dev: entry.dev,
@@ -914,9 +1033,21 @@ fn walk_dir_par(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
 }
 
 fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
-        return;
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            ctx.c_unreadable.fetch_add(1, Ordering::Relaxed);
+            let label = if dir_rel.is_empty() {
+                ".".to_string()
+            } else {
+                crate::error::escape_path_controls(dir_rel)
+            };
+            ctx.unreadable_dirs
+                .lock()
+                .unwrap()
+                .push((label, e.to_string()));
+            return;
+        }
     };
 
     let mut raw_entries: Vec<fs::DirEntry> = Vec::new();
@@ -960,7 +1091,7 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
         }
     }
 
-    let check_exclusions = ctx.always_check_exclusions || ctx.excluded_parent_dirs.contains(dir);
+    let check_exclusions = ctx.dir_needs_exclusions(dir_rel);
     let check_globs = ctx.has_glob_out;
 
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
@@ -982,6 +1113,14 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
         let name = name_os.to_string_lossy();
         let rel = join_rel(dir_rel, &name);
 
+        if crate::apfs::has_invalid_root_colon_prefix(&rel)
+            || crate::apfs::has_invalid_rel_chars(&rel)
+        {
+            ctx.c_path.fetch_add(1, Ordering::Relaxed);
+            ctx.note_example(&rel);
+            continue;
+        }
+
         // Pre-lstat lexical pruning: NEVER call lstat()/statfs() on mounted paths or excluded paths
         // (avoids blocking NFSv3 RPC GETATTR probes on busy/hung loopback rclone mounts).
         if check_exclusions {
@@ -990,7 +1129,7 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
                 ctx.note_example(&rel);
                 continue;
             }
-            if ctx.is_excluded_path(&path, &rel) {
+            if ctx.is_excluded_rel(&rel) {
                 ctx.c_path.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -1010,11 +1149,16 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
             continue;
         }
         if ft.is_dir() {
+            if ctx.secret_matcher.is_match_file("", &name) {
+                ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+                ctx.note_example(&rel);
+                continue;
+            }
             if ctx.skip_dotfiles && name.starts_with('.') {
                 ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if ctx.dir_names_out.contains(name.as_ref()) {
+            if ctx.dir_names_out.contains(&name.to_ascii_lowercase()) {
                 ctx.c_dir_name.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -1023,11 +1167,6 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
                     && is_mount_point_fast(&path, &md, ctx.root_dev, &ctx.mounted_paths))
             {
                 ctx.c_mount.fetch_add(1, Ordering::Relaxed);
-                ctx.note_example(&rel);
-                continue;
-            }
-            if ctx.secret_re.is_match(&name) {
-                ctx.c_secret.fetch_add(1, Ordering::Relaxed);
                 ctx.note_example(&rel);
                 continue;
             }
@@ -1043,7 +1182,9 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
             continue;
         }
 
-        if let Some(target_rel) = rel.strip_suffix(&ctx.stub_suffix).map(str::to_string) {
+        if let Some(target_rel) =
+        crate::ops::strip_suffix_ci(&rel, &ctx.stub_suffix).map(str::to_string)
+    {
             let parsed = if ctx.parse_stubs {
                 OffloadStub::read(&path)
             } else {
@@ -1057,6 +1198,11 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
             continue;
         }
 
+        if ctx.matches_secret_file(dir_rel, &name) {
+            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
+            ctx.note_example(&rel);
+            continue;
+        }
         if ctx.skip_dotfiles && name.starts_with('.') {
             ctx.c_dotfile.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -1068,12 +1214,7 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
                 continue;
             }
         }
-        if ctx.secret_re.is_match(&name) {
-            ctx.c_secret.fetch_add(1, Ordering::Relaxed);
-            ctx.note_example(&rel);
-            continue;
-        }
-        if ctx.volatile_re.is_match(&name) {
+        if ctx.volatile_matcher.is_match(&name) {
             ctx.c_volatile.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -1096,6 +1237,7 @@ fn walk_dir_fallback(ctx: &SharedCtx, dir: &Path, dir_rel: &str, is_root: bool) 
                 logical_bytes: log_b,
                 mtime_ns: mtime_ns(&md),
                 mtime_secs: md.mtime(),
+                ctime_ns: ctime_ns(&md),
                 ctime_secs: ctime_secs(&md),
                 ino: md.ino(),
                 dev: md.dev(),
@@ -1128,7 +1270,7 @@ pub fn stubs_under(target: &Path, suffix: &str) -> Vec<PathBuf> {
         let ok = target
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|n| n.ends_with(suffix))
+            .map(|n| crate::ops::strip_suffix_ci(n, suffix).is_some())
             .unwrap_or(false);
         return if ok { vec![target.to_path_buf()] } else { Vec::new() };
     }
@@ -1158,7 +1300,7 @@ pub fn stubs_under(target: &Path, suffix: &str) -> Vec<PathBuf> {
             } else if m.is_file()
                 && p.file_name()
                     .and_then(|s| s.to_str())
-                    .map(|n| n.ends_with(suffix))
+                    .map(|n| crate::ops::strip_suffix_ci(n, suffix).is_some())
                     .unwrap_or(false)
             {
                 out.push(p);

@@ -894,6 +894,7 @@ CREATE TABLE IF NOT EXISTS hash_index (
     rel_path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
+    ctime_ns INTEGER NOT NULL DEFAULT 0,
     ino INTEGER NOT NULL,
     dev INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
@@ -1105,6 +1106,7 @@ pub fn compact_state_db_in_dir(state_dir: &Path, execute: bool) -> Result<Catalo
     let rollups = src.load_all_daily_rollups()?;
     let samples = src.load_all_transfer_samples()?;
     let bench_runs = src.load_all_bench_runs()?;
+    let backend_meta_id = src.get_meta_str(crate::db::REMOTE_BACKEND_META_KEY);
 
     // 2. Intern unique remote objects and build packed blob list.
     let mut obj_map: HashMap<String, usize> = HashMap::new();
@@ -1589,14 +1591,15 @@ pub fn compact_state_db_in_dir(state_dir: &Path, execute: bool) -> Result<Catalo
         // Copy auxiliary tables losslessly (`hash_index`, `pins`, `daily_rollups`, `transfer_samples`, `bench_runs`).
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO hash_index(rel_path, size, mtime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO hash_index(rel_path, size, mtime_ns, ctime_ns, ino, dev, sha256, blake3, is_secret, is_sqlite, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for h in &hashes {
                 stmt.execute(params![
                     h.rel_path,
                     h.size as i64,
                     h.mtime_ns,
+                    h.ctime_ns,
                     h.ino as i64,
                     h.dev as i64,
                     h.sha256,
@@ -1680,6 +1683,12 @@ pub fn compact_state_db_in_dir(state_dir: &Path, execute: bool) -> Result<Catalo
             tx.execute(
                 "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES (?1, ?2)",
                 params![k, v],
+            )?;
+        }
+        if let Some(ref bid) = backend_meta_id {
+            tx.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES (?1, ?2)",
+                params![crate::db::REMOTE_BACKEND_META_KEY, bid],
             )?;
         }
 
@@ -1827,9 +1836,10 @@ pub async fn catalog_offload(
 ) -> Result<CatalogOffloadReport> {
     let t0 = Instant::now();
     if execute && cfg.is_stop_present(root) {
-        return Err(SwapError::refused(
-            "STOP file is present; refusing catalog offload",
-        ));
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing catalog offload",
+            cfg.stop_file_display()
+        )));
     }
     let _lock = if execute {
         Some(crate::engine::acquire_write_lease(
@@ -2206,7 +2216,14 @@ pub async fn ensure_catalog_hydrated(root: &Path, cfg: &SwapConfig) -> Result<bo
         return Ok(false);
     }
     if read_catalog_stub(&state_dir).is_some() {
-        let rep = catalog_hydrate(root, cfg, true).await?;
+        let rep = if tokio::runtime::Handle::try_current().is_ok() {
+            catalog_hydrate(root, cfg, true).await?
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(catalog_hydrate(root, cfg, true))?
+        };
         return Ok(!rep.already_local);
     }
     Ok(false)

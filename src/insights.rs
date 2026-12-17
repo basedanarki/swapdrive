@@ -738,6 +738,12 @@ pub struct InsightsReport {
     pub size_buckets: Vec<SizeBreakdown>,
     pub top_extensions: Vec<ExtBreakdown>,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unreadable_paths: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Default)]
@@ -850,23 +856,25 @@ pub fn run_insights(root: &Path, cfg: &SwapConfig) -> Result<InsightsReport> {
     let provider_sb = cfg.storagebench_provider_name().to_string();
     let provider_tel = cfg.telemetry_provider_name().to_string();
     if let Some(db) = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root))? {
-        let (_, ib) = db.remote_summary()?;
-        indexed_remote_bytes = ib;
         traffic = db.traffic_summary(now_secs as u64).unwrap_or_default();
-        let _ = db.for_each_remote_shape(|rel_opt, key, _bytes, enc| {
-            let rel = rel_opt.unwrap_or(key);
-            if seen_remote_paths.contains(rel) || ignore_set.is_match(rel) {
-                return;
-            }
-            seen_remote_paths.insert(rel.to_string());
-            total_remote_entries += 1;
-            if enc == "pack" {
-                packed_entries += 1;
-                pack_keys.insert(key.to_string());
-            } else {
-                standalone_keys.insert(key.to_string());
-            }
-        });
+        if db.remote_matches_backend(&cfg.backend_identity_key(root)) {
+            let (_, ib) = db.remote_summary()?;
+            indexed_remote_bytes = ib;
+            let _ = db.for_each_remote_shape(|rel_opt, key, _bytes, enc| {
+                let rel = rel_opt.unwrap_or(key);
+                if seen_remote_paths.contains(rel) || ignore_set.is_match(rel) {
+                    return;
+                }
+                seen_remote_paths.insert(rel.to_string());
+                total_remote_entries += 1;
+                if enc == "pack" {
+                    packed_entries += 1;
+                    pack_keys.insert(key.to_string());
+                } else {
+                    standalone_keys.insert(key.to_string());
+                }
+            });
+        }
         let day_30 = (Utc::now() - Duration::days(30))
             .format("%Y-%m-%d")
             .to_string();
@@ -1080,6 +1088,7 @@ pub fn run_insights(root: &Path, cfg: &SwapConfig) -> Result<InsightsReport> {
         size_buckets,
         top_extensions,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        unreadable_paths: scan.excluded.unreadable,
     })
 }
 
@@ -1105,6 +1114,7 @@ pub fn aggregate_insights(
     let mut indexed_remote_bytes = 0u64;
     let mut est_remote_bytes = 0u64;
     let mut est_monthly_storage_usd = 0.0f64;
+    let mut unreadable_paths = 0u64;
     let mut traffic = TrafficSummary::default();
     let mut providers: HashSet<String> = HashSet::new();
 
@@ -1132,6 +1142,7 @@ pub fn aggregate_insights(
         indexed_remote_bytes = indexed_remote_bytes.saturating_add(d.indexed_remote_bytes);
         est_remote_bytes = est_remote_bytes.saturating_add(d.est_remote_bytes);
         est_monthly_storage_usd += d.est_monthly_storage_usd;
+        unreadable_paths = unreadable_paths.saturating_add(d.unreadable_paths);
         traffic.uploaded_bytes_7d = traffic
             .uploaded_bytes_7d
             .saturating_add(d.traffic.uploaded_bytes_7d);
@@ -1336,6 +1347,7 @@ pub fn aggregate_insights(
         size_buckets,
         top_extensions,
         elapsed_ms,
+        unreadable_paths,
     };
 
     AllInsightsReport {
@@ -2106,7 +2118,11 @@ fn bucket_depth(max_depth: usize) -> &'static str {
 
 pub fn quick_stats_from_db(root: &Path, cfg: &SwapConfig, rng_seed: u64) -> Option<QuickDbStats> {
     let db = StateDb::open_readonly_if_exists(&cfg.state_dir_path(root)).ok()??;
-    let (_, remote_bytes) = db.remote_summary().ok().unwrap_or((0, 0));
+    let (_, remote_bytes) = if db.remote_matches_backend(&cfg.backend_identity_key(root)) {
+        db.remote_summary().ok().unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

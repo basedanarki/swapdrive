@@ -88,7 +88,7 @@ pub fn mount_status(root: &Path, cfg: &SwapConfig) -> MountStatus {
     let alive = pid.map(pid_is_alive).unwrap_or(false);
     let wpid = read_pid(&watch_pid_file(&sdir)).filter(|&p| pid_is_alive(p));
     MountStatus {
-        engine: format!("{:?}", cfg.mount.engine).to_ascii_lowercase(),
+        engine: cfg.mount.engine.as_str().to_string(),
         mount_dir: mdir.display().to_string(),
         cache_dir: cdir.display().to_string(),
         mounted: is_path_mounted(&mdir),
@@ -163,9 +163,9 @@ pub fn start_mount(root: &Path, cfg: &SwapConfig, cfg_path: &Path) -> Result<Mou
     }
     if cfg.is_stop_present(root) {
         let _ = unmount_only(root, cfg);
-        return Err(SwapError::refused(format!(
-            "STOP file is present ({:?}); refusing to mount",
-            cfg.stop_file_path(root)
+        return Err(SwapError::stopped(format!(
+            "STOP file is present at {}; refusing to mount",
+            cfg.stop_file_display()
         )));
     }
     let st = mount_status(root, cfg);

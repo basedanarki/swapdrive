@@ -22,6 +22,18 @@ pub enum BenchSuite {
     Remote,
 }
 
+impl BenchSuite {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Scan => "scan",
+            Self::Hash => "hash",
+            Self::LocalIo => "local-io",
+            Self::Remote => "remote",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ScanBenchResult {
     pub rust_elapsed_ms: f64,
@@ -132,7 +144,7 @@ pub async fn run_bench(
 
     Ok(BenchReport {
         drive: drive_name,
-        suite: format!("{suite:?}").to_ascii_lowercase(),
+        suite: suite.as_str().to_string(),
         passive_read_only: true,
         scan,
         hash,

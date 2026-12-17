@@ -123,6 +123,7 @@ pub struct BulkDirEntry {
     pub mtime_secs: i64,
     pub mtime_ns: i64,
     pub ctime_secs: i64,
+    pub ctime_ns: i64,
     pub logical_bytes: u64,
     pub alloc_bytes: u64,
     pub private_bytes: Option<u64>,
@@ -363,6 +364,7 @@ pub fn read_dir_bulk_apfs(
                         mtime_secs: 0,
                         mtime_ns: 0,
                         ctime_secs: 0,
+                        ctime_ns: 0,
                         logical_bytes: 0,
                         alloc_bytes: 0,
                         private_bytes: None,
@@ -395,9 +397,13 @@ pub fn read_dir_bulk_apfs(
                         .saturating_add(nsec);
                 }
                 let mut ctime_secs = 0i64;
+                let mut ctime_ns = 0i64;
                 if (ret_cmn & ATTR_CMN_CHGTIME) != 0 {
                     ctime_secs = read_i64(rec, &mut c)?;
-                    let _cnsec = read_i64(rec, &mut c)?;
+                    let cnsec = read_i64(rec, &mut c)?;
+                    ctime_ns = ctime_secs
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(cnsec);
                 }
                 let mut mode = 0u32;
                 if (ret_cmn & ATTR_CMN_ACCESSMASK) != 0 {
@@ -454,6 +460,7 @@ pub fn read_dir_bulk_apfs(
                     mtime_secs,
                     mtime_ns,
                     ctime_secs,
+                    ctime_ns,
                     logical_bytes,
                     alloc_bytes,
                     private_bytes: priv_opt,
@@ -751,16 +758,114 @@ pub fn finalize_fd_mtime_mode(
     }
     if let Some(mode) = mode_opt {
         unsafe {
-            let _ = libc::fchmod(fd, (mode & 0o7777) as libc::mode_t);
+            let _ = libc::fchmod(fd, (mode & 0o777) as libc::mode_t);
         }
     }
     file.metadata().ok()
 }
 
+/// Strip repeated leading `./` / `.\` prefixes along with any consecutive slashes following them
+/// so `.//ALT.TOML` -> `ALT.TOML` and `././/ok.bin` -> `ok.bin`, never leaving a leading `/`.
+pub fn strip_leading_dot_slashes(s: &str) -> &str {
+    let mut t = s.trim();
+    while let Some(rest) = t.strip_prefix("./").or_else(|| t.strip_prefix(".\\")) {
+        t = rest.trim_start_matches(['/', '\\']);
+    }
+    t
+}
+
+/// Returns true if `s` (after stripping leading `./`, `.\`, and redundant slash runs after them)
+/// starts with a Windows drive-letter prefix such as `C:/...`, `C:\...`, `./C:/...`, `.//C:/...`,
+/// or `c:foo`.
+pub fn has_windows_drive_prefix(s: &str) -> bool {
+    let t = strip_leading_dot_slashes(s);
+    let b = t.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Returns true if `c` is a Unicode control character (C0/DEL/C1) or bidirectional override/isolate
+/// format character (U+061C, U+200E..=U+200F, U+202A..=U+202E, U+2066..=U+2069) that can spoof
+/// paths or inject terminal escapes.
+pub fn is_unsafe_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Returns true if `s` contains any control/bidi character or backslash invalid in canonical relative paths.
+pub fn has_invalid_rel_chars(s: &str) -> bool {
+    s.contains('\\') || s.chars().any(is_unsafe_control_or_bidi)
+}
+
+/// Returns true if `s` starts with either a Windows drive-letter prefix (`C:/...`, `c:foo`) or
+/// a colon-terminated first path segment (`ab:/c`, `x:`), which are refused as remote object keys.
+pub fn has_invalid_root_colon_prefix(s: &str) -> bool {
+    if has_windows_drive_prefix(s) {
+        return true;
+    }
+    let t = strip_leading_dot_slashes(s);
+    t.split(['/', '\\'])
+        .next()
+        .is_some_and(|seg| !seg.is_empty() && seg.ends_with(':'))
+}
+
+/// Resolve the true on-disk casing of an already-validated symlink-free relative path under `root`
+/// (e.g. `renders` -> `Renders`, `HOT.BIN` -> `Hot.bin` on case-insensitive APFS), preserving any
+/// non-existent tail components verbatim so `push`, `ls`, `info`, `explain`, and `rm` never emit
+/// wrong-case keys or stubs.
+pub fn canonical_rel_under_root(root: &Path, rel: &str) -> String {
+    let root_can = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let full = root.join(rel);
+    if let Ok(md) = fs::symlink_metadata(&full) {
+        if !md.file_type().is_symlink() {
+            if let Ok(can) = full.canonicalize() {
+                if let Ok(r) = can.strip_prefix(&root_can) {
+                    let s = r.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for split_at in (1..parts.len()).rev() {
+        let mut pfx = root.to_path_buf();
+        for seg in &parts[..split_at] {
+            pfx.push(seg);
+        }
+        if let Ok(md) = fs::symlink_metadata(&pfx) {
+            if !md.file_type().is_symlink() {
+                if let Ok(can) = pfx.canonicalize() {
+                    if let Ok(r) = can.strip_prefix(&root_can) {
+                        let base = r.to_string_lossy().replace('\\', "/");
+                        let tail = parts[split_at..].join("/");
+                        return if base.is_empty() {
+                            tail
+                        } else {
+                            format!("{base}/{tail}")
+                        };
+                    }
+                }
+            }
+        }
+    }
+    rel.to_string()
+}
+
 /// Normalize and validate a repo-relative path, rejecting traversal, backslashes, absolute paths,
-/// null bytes, and symlinks on ANY component under `root`.
+/// Windows drive-letter prefixes, null bytes, and symlinks on ANY component under `root`.
 pub fn safe_rel_path(root: &Path, rel: &str) -> Option<(String, PathBuf)> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+    if rel.is_empty()
+        || has_invalid_rel_chars(rel)
+        || rel.starts_with('/')
+        || has_invalid_root_colon_prefix(rel)
+    {
         return None;
     }
     let mut norm = rel;
@@ -1854,6 +1959,22 @@ pub fn mtime_ns(meta: &Metadata) -> i64 {
 #[inline]
 pub fn ctime_secs(meta: &Metadata) -> i64 {
     meta.ctime()
+}
+
+#[inline]
+pub fn ctime_ns(meta: &Metadata) -> i64 {
+    meta.ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.ctime_nsec())
+}
+
+/// Strict file identity tuple `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` for
+/// read-only TOCTOU checks where no rename occurs (catches `touch -r` / restored-mtime edits).
+#[inline]
+pub fn stat_identity_strict(meta: &Metadata) -> (u64, u64, u64, i128, i128) {
+    let mtime = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+    let ctime = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+    (meta.dev(), meta.ino(), meta.size(), mtime, ctime)
 }
 
 /// Check Unix `access(path, W_OK)`.

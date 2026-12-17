@@ -10,8 +10,34 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+
+static ACTIVE_BENCH_CHILD_PID: AtomicU32 = AtomicU32::new(0);
+static BENCH_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static BENCH_BUILD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct BuildActiveGuard;
+impl BuildActiveGuard {
+    fn enter() -> Self {
+        BENCH_BUILD_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for BuildActiveGuard {
+    fn drop(&mut self) {
+        BENCH_BUILD_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 struct TempBenchDir(PathBuf);
 
@@ -46,6 +72,7 @@ pub struct CompareOptions {
     pub tools: Vec<String>,
     pub bins_dir: Option<PathBuf>,
     pub html_out: Option<PathBuf>,
+    pub force: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -228,21 +255,39 @@ fn restored_ssd_usage(dir: &Path, skip_suffix: Option<&str>) -> (usize, u64) {
 }
 
 fn run_timed(bin: &Path, args: &[String], envs: &[(&str, String)]) -> (f64, bool, String) {
+    if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return (0.0, false, String::new());
+    }
     let t0 = Instant::now();
     let mut cmd = Command::new(bin);
     cmd.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    match cmd.output() {
-        Ok(out) => {
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if out.status.success() {
-                (ms, true, String::new())
-            } else {
-                let err = String::from_utf8_lossy(&out.stderr);
-                let tail: String = err.chars().rev().take(320).collect::<String>().chars().rev().collect();
-                (ms, false, tail)
+    match cmd.spawn() {
+        Ok(child) => {
+            ACTIVE_BENCH_CHILD_PID.store(child.id(), Ordering::SeqCst);
+            let res = child.wait_with_output();
+            ACTIVE_BENCH_CHILD_PID.store(0, Ordering::SeqCst);
+            match res {
+                Ok(out) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if out.status.success() {
+                        (ms, true, String::new())
+                    } else {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let tail: String = err
+                            .chars()
+                            .rev()
+                            .take(320)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        (ms, false, tail)
+                    }
+                }
+                Err(e) => (t0.elapsed().as_secs_f64() * 1000.0, false, e.to_string()),
             }
         }
         Err(e) => (t0.elapsed().as_secs_f64() * 1000.0, false, e.to_string()),
@@ -344,13 +389,23 @@ struct Datasets {
 }
 
 fn build_datasets(root: &Path, small_count: usize, small_kib: usize, big_mib: usize) -> Result<Datasets> {
+    let _guard = BuildActiveGuard::enter();
+    let check_abort = || -> Result<()> {
+        if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            anyhow::bail!("benchmark interrupted by signal");
+        }
+        Ok(())
+    };
+    check_abort()?;
     let small_sz = small_kib * 1024;
     let su_dir = root.join("small_unique");
     for s in 0..10 {
+        check_abort()?;
         fs::create_dir_all(su_dir.join(format!("d{s:02}")))?;
     }
     let mut buf = vec![0u8; small_sz];
     for i in 0..small_count {
+        check_abort()?;
         fill_prng(&mut buf, (i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let p = su_dir.join(format!("d{:02}/f{:04}.bin", i % 10, i));
         fs::write(&p, &buf)?;
@@ -363,14 +418,17 @@ fn build_datasets(root: &Path, small_count: usize, small_kib: usize, big_mib: us
     let uniq_n = (small_count / 4).max(1);
     for c in 0..4 {
         for s in 0..10 {
+            check_abort()?;
             fs::create_dir_all(sc_dir.join(format!("copy{c}/d{s:02}")))?;
         }
     }
     for i in 0..uniq_n {
+        check_abort()?;
         fill_prng(&mut buf, (i as u64).wrapping_add(99_991).wrapping_mul(0xBF58_476D_1CE4_E5B9));
         let base_p = sc_dir.join(format!("copy0/d{:02}/c{:04}.bin", i % 10, i));
         fs::write(&base_p, &buf)?;
         for c in 1..4 {
+            check_abort()?;
             let dst = sc_dir.join(format!("copy{c}/d{:02}/c{:04}.bin", i % 10, i));
             reflink_or_copy(&base_p, &dst)?;
         }
@@ -381,6 +439,7 @@ fn build_datasets(root: &Path, small_count: usize, small_kib: usize, big_mib: us
     let sample_md = fs::symlink_metadata(sc_dir.join("copy0/d00/c0000.bin"))?;
     let sc_reflink = private_bytes(&sc_dir.join("copy0/d00/c0000.bin"), &sample_md, 65_536) == 0;
 
+    check_abort()?;
     let big_dir = root.join("big");
     fs::create_dir_all(&big_dir)?;
     let big_rel = "render.mp4".to_string();
@@ -391,6 +450,7 @@ fn build_datasets(root: &Path, small_count: usize, small_kib: usize, big_mib: us
         let mut rem = big_mib * (1 << 20);
         let mut idx = 1u64;
         while rem > 0 {
+            check_abort()?;
             let n = rem.min(chunk.len());
             fill_prng(&mut chunk[..n], idx.wrapping_mul(0x94D0_49BB_1331_11EB));
             f.write_all(&chunk[..n])?;
@@ -440,17 +500,55 @@ fn stats_from(vals: &[f64]) -> MetricStats {
 }
 
 pub async fn run_compare(opts: CompareOptions) -> Result<CompareReport> {
+    if let Some(ref html_path) = opts.html_out {
+        if crate::ops::is_unconditionally_protected_output_path(html_path, None) {
+            return Err(crate::error::SwapError::refused(format!(
+                "refusing compare --html on protected control/metadata, stub, or symlink path: {}",
+                html_path.display()
+            )));
+        }
+        crate::ops::check_output_file_writable(html_path, opts.force, "compare --html", None)?;
+    }
+    if opts.rounds == 0 {
+        return Err(crate::error::SwapError::invalid_arg(
+            "--rounds must be >= 1",
+        ));
+    }
+    if opts.small_count == 0 {
+        return Err(crate::error::SwapError::invalid_arg(
+            "--small-count must be >= 1",
+        ));
+    }
+    if opts.small_kib == 0 {
+        return Err(crate::error::SwapError::invalid_arg(
+            "--small-kib must be >= 1",
+        ));
+    }
+    if opts.big_mib == 0 {
+        return Err(crate::error::SwapError::invalid_arg(
+            "--big-mib must be >= 1",
+        ));
+    }
+    const SUPPORTED_TOOLS: &[&str] = &[
+        "swapdrive",
+        "swapdrive-mirror",
+        "rclone",
+        "s5cmd",
+        "restic",
+        "rustic",
+    ];
     let self_bin = std::env::current_exe().context("resolve current swapdrive binary")?;
     let wanted: Vec<String> = if opts.tools.is_empty() || opts.tools.iter().any(|t| t == "auto") {
-        vec![
-            "swapdrive".into(),
-            "swapdrive-mirror".into(),
-            "rclone".into(),
-            "s5cmd".into(),
-            "restic".into(),
-            "rustic".into(),
-        ]
+        SUPPORTED_TOOLS.iter().map(|s| (*s).to_string()).collect()
     } else {
+        for t in &opts.tools {
+            if !SUPPORTED_TOOLS.contains(&t.as_str()) {
+                return Err(crate::error::SwapError::invalid_arg(format!(
+                    "unsupported comparison tool {t:?}; supported tools: {}",
+                    SUPPORTED_TOOLS.join(", ")
+                )));
+            }
+        }
         opts.tools.clone()
     };
 
@@ -473,114 +571,211 @@ pub async fn run_compare(opts: CompareOptions) -> Result<CompareReport> {
         }
     }
 
+    if selected.is_empty() {
+        return Err(crate::error::SwapError::invalid_arg(format!(
+            "no runnable comparison tools found (skipped/unavailable: {}); supported tools: swapdrive, swapdrive-mirror, rclone, s5cmd, restic, rustic",
+            skipped_missing.join(", ")
+        )));
+    }
+
+    BENCH_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+    // Register OS signal handlers synchronously BEFORE creating the temp directory so no
+    // SIGTERM / SIGINT / SIGHUP arriving immediately after TempBenchDir::new() can be lost.
+    let mut sig_term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sig_int =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let mut sig_hup =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
     let tmp = TempBenchDir::new().context("create benchmark temp dir")?;
+    let cleanup_dir = Arc::new(tmp.path().to_path_buf());
+    let _sig_guard = AbortOnDrop(tokio::spawn(async move {
+        let exit_code = tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sig_term {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => 143,
+            _ = async {
+                if let Some(ref mut s) = sig_int {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => 130,
+            _ = async {
+                if let Some(ref mut s) = sig_hup {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => 129,
+        };
+        BENCH_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        let pid = ACTIVE_BENCH_CHILD_PID.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        // Wait for any active blocking `build_datasets` thread to notice `BENCH_SHUTTING_DOWN`
+        // and exit before deleting `cleanup_dir`, so it can never call `create_dir_all` afterward.
+        for _ in 0..60 {
+            if !BENCH_BUILD_ACTIVE.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for _ in 0..4 {
+            if !cleanup_dir.exists() || fs::remove_dir_all(cleanup_dir.as_path()).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        std::process::exit(exit_code);
+    }));
     let base = tmp.path();
-    let store_dir = base.join("s3_store");
-    let scratch = base.join("work");
-    fs::create_dir_all(&scratch)?;
+    let res: Result<CompareReport> = async {
+        let store_dir = base.join("s3_store");
+        let scratch = base.join("work");
+        fs::create_dir_all(&scratch)?;
 
-    let ds_dir = base.join("ds");
-    let sc = opts.small_count.max(8);
-    let sk = opts.small_kib.max(1);
-    let bm = opts.big_mib.max(8);
-    let ds = tokio::task::spawn_blocking(move || build_datasets(&ds_dir, sc, sk, bm)).await??;
+        let ds_dir = base.join("ds");
+        let sc = opts.small_count.max(1);
+        let sk = opts.small_kib.max(1);
+        let bm = opts.big_mib.max(1);
+        let ds = tokio::task::spawn_blocking(move || build_datasets(&ds_dir, sc, sk, bm)).await??;
 
-    let srv = S3MockServer::start(store_dir.clone()).await?;
-    let endpoint = srv.endpoint();
+        let srv = S3MockServer::start(store_dir.clone()).await?;
+        let endpoint = srv.endpoint();
 
-    let mut samples: HashMap<String, HashMap<String, Vec<f64>>> = HashMap::new();
-    let mut wires: HashMap<String, BTreeMap<String, WireSnapshot>> = HashMap::new();
-    let mut errors: HashMap<String, (usize, Vec<String>)> = HashMap::new();
-    for (tid, _) in &selected {
-        samples.insert(tid.clone(), HashMap::new());
-        wires.insert(tid.clone(), BTreeMap::new());
-        errors.insert(tid.clone(), (0, Vec::new()));
-    }
+        let mut samples: HashMap<String, HashMap<String, Vec<f64>>> = HashMap::new();
+        let mut wires: HashMap<String, BTreeMap<String, WireSnapshot>> = HashMap::new();
+        let mut errors: HashMap<String, (usize, Vec<String>)> = HashMap::new();
+        for (tid, _) in &selected {
+            samples.insert(tid.clone(), HashMap::new());
+            wires.insert(tid.clone(), BTreeMap::new());
+            errors.insert(tid.clone(), (0, Vec::new()));
+        }
 
-    let rounds = opts.rounds.max(1);
-    for r in 0..rounds {
-        let mut order = selected.clone();
-        let shift = r % order.len();
-        order.rotate_left(shift);
-        for (tid, bin) in order {
-            let rec_wire = r == 0;
-            let res = run_one_tool_round(
-                &tid,
-                &bin,
-                &ds,
-                &endpoint,
-                &store_dir,
-                &scratch,
-                r,
-                &srv,
-                rec_wire,
+        let rounds = opts.rounds.max(1);
+        for r in 0..rounds {
+            if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut order = selected.clone();
+            let shift = r % order.len();
+            order.rotate_left(shift);
+            for (tid, bin) in order {
+                if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    break;
+                }
+                let rec_wire = r == 0;
+                let res = run_one_tool_round(
+                    &tid,
+                    &bin,
+                    &ds,
+                    &endpoint,
+                    &store_dir,
+                    &scratch,
+                    r,
+                    &srv,
+                    rec_wire,
+                );
+                let smap = samples.get_mut(&tid).unwrap();
+                for (k, v) in res.metrics {
+                    smap.entry(k).or_default().push(v);
+                }
+                if rec_wire {
+                    wires.insert(tid.clone(), res.wire);
+                }
+                let e = errors.get_mut(&tid).unwrap();
+                e.0 += res.errors;
+                for msg in res.error_msgs {
+                    if e.1.len() < 5 {
+                        e.1.push(msg);
+                    }
+                }
+            }
+        }
+
+        srv.stop();
+
+        if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(crate::error::SwapError::refused(
+                "benchmark interrupted by signal",
+            ));
+        }
+
+        let mut tools_out: BTreeMap<String, ToolCompareSummary> = BTreeMap::new();
+        for (tid, bin) in &selected {
+            let mut st_map: BTreeMap<String, MetricStats> = BTreeMap::new();
+            if let Some(m) = samples.get(tid) {
+                for (k, vals) in m {
+                    if !vals.is_empty() {
+                        st_map.insert(k.clone(), stats_from(vals));
+                    }
+                }
+            }
+            let (ecnt, emsgs) = errors.remove(tid).unwrap_or((0, Vec::new()));
+            tools_out.insert(
+                tid.clone(),
+                ToolCompareSummary {
+                    version: tool_version(bin, tid),
+                    errors: ecnt,
+                    error_msgs: emsgs,
+                    stats: st_map,
+                    wire: wires.remove(tid).unwrap_or_default(),
+                },
             );
-            let smap = samples.get_mut(&tid).unwrap();
-            for (k, v) in res.metrics {
-                smap.entry(k).or_default().push(v);
-            }
-            if rec_wire {
-                wires.insert(tid.clone(), res.wire);
-            }
-            let e = errors.get_mut(&tid).unwrap();
-            e.0 += res.errors;
-            for msg in res.error_msgs {
-                if e.1.len() < 5 {
-                    e.1.push(msg);
-                }
-            }
         }
-    }
 
-    srv.stop();
+        let mut report = CompareReport {
+            host_os: std::env::consts::OS.to_string(),
+            host_arch: std::env::consts::ARCH.to_string(),
+            cpus: num_cpus::get(),
+            s3_server: "built-in Rust S3MockServer (HTTP/1.1 + 206 Range + multipart)".into(),
+            rounds,
+            small_count: sc,
+            small_kib: sk,
+            big_mib: bm,
+            apfs_or_reflink_cloned: ds.sc_reflink,
+            skipped_missing_tools: skipped_missing,
+            tools: tools_out,
+            html_written: None,
+        };
 
-    let mut tools_out: BTreeMap<String, ToolCompareSummary> = BTreeMap::new();
-    for (tid, bin) in &selected {
-        let mut st_map: BTreeMap<String, MetricStats> = BTreeMap::new();
-        if let Some(m) = samples.get(tid) {
-            for (k, vals) in m {
-                if !vals.is_empty() {
-                    st_map.insert(k.clone(), stats_from(vals));
-                }
+        if let Some(ref html_path) = opts.html_out {
+            if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(crate::error::SwapError::refused(
+                    "benchmark interrupted by signal",
+                ));
             }
+            if crate::ops::is_unconditionally_protected_output_path(html_path, None) {
+                return Err(crate::error::SwapError::refused(format!(
+                    "refusing compare --html on protected control/metadata, stub, or symlink path: {}",
+                    html_path.display()
+                )));
+            }
+            crate::ops::check_output_file_writable(html_path, opts.force, "compare --html", None)?;
+            crate::apfs::write_file_atomic_nofollow(html_path, render_compare_html(&report).as_bytes())?;
+            report.html_written = Some(html_path.display().to_string());
         }
-        let (ecnt, emsgs) = errors.remove(tid).unwrap_or((0, Vec::new()));
-        tools_out.insert(
-            tid.clone(),
-            ToolCompareSummary {
-                version: tool_version(bin, tid),
-                errors: ecnt,
-                error_msgs: emsgs,
-                stats: st_map,
-                wire: wires.remove(tid).unwrap_or_default(),
-            },
-        );
+
+        Ok(report)
     }
+    .await;
 
-    let mut report = CompareReport {
-        host_os: std::env::consts::OS.to_string(),
-        host_arch: std::env::consts::ARCH.to_string(),
-        cpus: num_cpus::get(),
-        s3_server: "built-in Rust S3MockServer (HTTP/1.1 + 206 Range + multipart)".into(),
-        rounds,
-        small_count: sc,
-        small_kib: sk,
-        big_mib: bm,
-        apfs_or_reflink_cloned: ds.sc_reflink,
-        skipped_missing_tools: skipped_missing,
-        tools: tools_out,
-        html_written: None,
-    };
-
-    if let Some(ref html_path) = opts.html_out {
-        if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(html_path, render_compare_html(&report))?;
-        report.html_written = Some(html_path.display().to_string());
+    if BENCH_SHUTTING_DOWN.load(Ordering::SeqCst) {
+        // Signal watcher is actively tearing down child/temp dir and will exit with 129/130/143.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        std::process::exit(143);
     }
-
-    Ok(report)
+    res
 }
 
 struct RoundResult {

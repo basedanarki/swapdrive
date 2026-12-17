@@ -298,11 +298,72 @@ pub struct RemoteClient {
     inner: Arc<BackendImpl>,
     multipart_store: Option<Arc<dyn ObjectStore>>,
     s3_direct: Option<Arc<S3Direct>>,
+    local_dir: Option<PathBuf>,
     cfg: Arc<SwapConfig>,
     journal_path: PathBuf,
     tuning: EffectiveTransferTuning,
     limiter: Option<Arc<RateLimiter>>,
     range_sem: Arc<Semaphore>,
+}
+
+/// Fast O(1) root symlink check for `backend.local_path` used on connect and `config validate`.
+/// Per-object accesses additionally enforce `ensure_local_key_nofollow` on every component.
+pub(crate) fn check_local_remote_root_no_symlinks(lp_dir: &Path) -> Result<()> {
+    if let Ok(md) = fs::symlink_metadata(lp_dir) {
+        if md.file_type().is_symlink() {
+            return Err(SwapError::config(format!(
+                "backend.local_path must not be a symlink: {}",
+                lp_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Bounded deep symlink walk inside `backend.local_path` for `doctor` audits.
+pub(crate) fn check_local_remote_no_symlinks(lp_dir: &Path) -> Result<()> {
+    if !lp_dir.exists() {
+        return Ok(());
+    }
+    if let Ok(md) = fs::symlink_metadata(lp_dir) {
+        if md.file_type().is_symlink() {
+            return Err(SwapError::config(format!(
+                "backend.local_path must not be a symlink: {}",
+                lp_dir.display()
+            )));
+        }
+        if !md.is_dir() {
+            return Ok(());
+        }
+    }
+    let mut stack = vec![lp_dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                visited += 1;
+                if visited > 50_000 {
+                    break;
+                }
+                let p = ent.path();
+                if let Ok(md) = fs::symlink_metadata(&p) {
+                    if md.file_type().is_symlink() {
+                        return Err(SwapError::config(format!(
+                            "backend.local_path contains a symlinked entry: {}",
+                            p.display()
+                        )));
+                    }
+                    if md.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        if visited > 50_000 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl RemoteClient {
@@ -332,6 +393,7 @@ impl RemoteClient {
                 .as_deref()
                 .ok_or_else(|| SwapError::refused("backend.local_path is missing"))?;
             let dir: PathBuf = cfg.resolve_under_root(root, raw);
+            check_local_remote_root_no_symlinks(&dir)?;
             fs::create_dir_all(&dir)
                 .with_context(|| format!("failed creating local remote dir {}", dir.display()))?;
             let store = LocalFileSystem::new_with_prefix(&dir)
@@ -340,6 +402,7 @@ impl RemoteClient {
                 inner: Arc::new(BackendImpl::ObjectStore(Arc::new(store))),
                 multipart_store: None,
                 s3_direct: None,
+                local_dir: Some(dir),
                 cfg: Arc::new(cfg.clone()),
                 journal_path,
                 tuning,
@@ -354,6 +417,7 @@ impl RemoteClient {
                 inner: Arc::new(BackendImpl::Gdrive(Arc::new(router))),
                 multipart_store: None,
                 s3_direct: None,
+                local_dir: None,
                 cfg: Arc::new(cfg.clone()),
                 journal_path,
                 tuning,
@@ -382,6 +446,7 @@ impl RemoteClient {
                 }),
                 multipart_store: None,
                 s3_direct: None,
+                local_dir: None,
                 cfg: Arc::new(cfg.clone()),
                 journal_path,
                 tuning,
@@ -491,12 +556,42 @@ impl RemoteClient {
             inner: Arc::new(BackendImpl::ObjectStore(store_s3)),
             multipart_store,
             s3_direct,
+            local_dir: None,
             cfg: Arc::new(cfg.clone()),
             journal_path,
             tuning,
             limiter,
             range_sem,
         })
+    }
+
+    /// Guard local-filesystem backend writes against symlinks nested inside `backend.local_path`
+    /// (e.g. `.swapdrive/local-remote/sub -> /tmp/ext_victim`) so writes can never escape outside.
+    fn ensure_local_key_nofollow(&self, key: &str) -> Result<()> {
+        let Some(ref base) = self.local_dir else {
+            return Ok(());
+        };
+        let mut cur = base.clone();
+        for seg in key.trim_start_matches('/').split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(SwapError::refused(format!(
+                    "refusing local remote write with parent traversal in key: {key}"
+                )));
+            }
+            cur.push(seg);
+            if let Ok(md) = fs::symlink_metadata(&cur) {
+                if md.file_type().is_symlink() {
+                    return Err(SwapError::refused(format!(
+                        "refusing local remote write through symlinked path: {}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_tuning(&self) -> EffectiveTransferTuning {
@@ -683,6 +778,7 @@ impl RemoteClient {
         }
         match self.inner.as_ref() {
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let path = ObjPath::from(key);
                 match store.head(&path).await {
                     Ok(meta) => Ok(Some(ListedObject {
@@ -999,6 +1095,7 @@ impl RemoteClient {
                 .await
             }
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let obj_path = ObjPath::from(key);
                 let mut attrs = Attributes::new();
                 if self.cfg.backend.kind != BackendKind::Local {
@@ -1125,6 +1222,7 @@ impl RemoteClient {
                 uploaded.md5
             }
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let obj_path = ObjPath::from(key);
                 let mut attrs = Attributes::new();
                 if self.cfg.backend.kind != BackendKind::Local {
@@ -1869,6 +1967,7 @@ impl RemoteClient {
         let fut = async {
             match self.inner.as_ref() {
                 BackendImpl::ObjectStore(store) => {
+                    self.ensure_local_key_nofollow(key)?;
                     let path = ObjPath::from(key);
                     let res = store.get(&path).await.map_err(|e| match e {
                         object_store::Error::NotFound { .. } => SwapError::missing(key),
@@ -1947,6 +2046,7 @@ impl RemoteClient {
         let fut = async {
             match self.inner.as_ref() {
                 BackendImpl::ObjectStore(store) => {
+                    self.ensure_local_key_nofollow(key)?;
                     let path = ObjPath::from(key);
                     let data = store
                         .get_range(&path, start..end)
@@ -2010,6 +2110,7 @@ impl RemoteClient {
         let fut = async {
             match self.inner.as_ref() {
                 BackendImpl::ObjectStore(store) => {
+                    self.ensure_local_key_nofollow(key)?;
                     let path = ObjPath::from(key);
                     let res = store.get(&path).await.map_err(|e| match e {
                         object_store::Error::NotFound { .. } => SwapError::missing(key),
@@ -2101,6 +2202,7 @@ impl RemoteClient {
         let BackendImpl::ObjectStore(store) = self.inner.as_ref() else {
             return Ok(None);
         };
+        self.ensure_local_key_nofollow(key)?;
         let Some(limit) = hint_bytes else {
             return Ok(None);
         };
@@ -2189,6 +2291,7 @@ impl RemoteClient {
         let BackendImpl::ObjectStore(store) = self.inner.as_ref() else {
             return Err(SwapError::refused("expected ObjectStore backend"));
         };
+        self.ensure_local_key_nofollow(key)?;
         let path = ObjPath::from(key);
         let total_size = match hint_bytes {
             Some(n) => n,
@@ -2364,6 +2467,7 @@ impl RemoteClient {
     ) -> Result<(String, u64)> {
         match self.inner.as_ref() {
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let path = ObjPath::from(key);
                 let total_size = match hint_bytes {
                     Some(n) => n,
@@ -2573,6 +2677,7 @@ impl RemoteClient {
     pub async fn get_range_bytes(&self, key: &str, start: u64, end: u64) -> Result<usize> {
         match self.inner.as_ref() {
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let path = ObjPath::from(key);
                 let b = store
                     .get_range(&path, start..end)
@@ -2612,6 +2717,7 @@ impl RemoteClient {
         }
         match self.inner.as_ref() {
             BackendImpl::ObjectStore(store) => {
+                self.ensure_local_key_nofollow(key)?;
                 let path = ObjPath::from(key);
                 match store.delete(&path).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),

@@ -343,6 +343,13 @@ pub fn validate_https_endpoint(ep: &str) -> Result<()> {
             "R2/S3 endpoint must use https:// (plaintext HTTP allowed on loopback only)",
         ));
     }
+    let parsed = url::Url::parse(ep)
+        .map_err(|e| SwapError::config(format!("invalid endpoint URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SwapError::config(
+            "endpoint URL must not embed credentials or userinfo; configure [auth.ro] and [auth.rw] instead",
+        ));
+    }
     Ok(())
 }
 
@@ -399,7 +406,7 @@ pub fn resolve_credentials(spec: &AuthSpec, fallback_endpoint: Option<&str>) -> 
 }
 
 pub fn check_auth(role: &str, spec: &AuthSpec, fallback_endpoint: Option<&str>) -> AuthCheck {
-    let configured = format!("{:?}", spec.source).to_ascii_lowercase();
+    let configured = spec.source.as_str().to_string();
     if matches!(spec.source, AuthSource::None) {
         return AuthCheck {
             role: role.to_string(),

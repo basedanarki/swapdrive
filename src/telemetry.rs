@@ -1447,6 +1447,11 @@ pub struct FeedbackPayload {
 }
 
 fn sanitize_feedback_text(raw: &str, max_chars: usize) -> String {
+    static EMAIL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ABS_PATH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WIN_PATH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static HEX32_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
     let mut s = crate::error::redact_sensitive(raw.trim());
     if let Ok(home) = std::env::var("HOME") {
         let h = home.trim_end_matches('/');
@@ -1454,6 +1459,21 @@ fn sanitize_feedback_text(raw: &str, max_chars: usize) -> String {
             s = s.replace(h, "<HOME>");
         }
     }
+    let email = EMAIL_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap()
+    });
+    let abs_path = ABS_PATH_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?:~|\$HOME|/Users|/home|/private|/var|/tmp|/etc)/[^\s"',;)]+"#).unwrap()
+    });
+    let win_path = WIN_PATH_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)(?:\b[A-Z]:\\[^\s"',;)]+|\\\\[^\s\\"',;)]+\\[^\s"',;)]+)"#)
+            .unwrap()
+    });
+    let hex32 = HEX32_RE.get_or_init(|| regex::Regex::new(r"(?i)\b[0-9a-f]{32}\b").unwrap());
+    s = email.replace_all(&s, "<email>").into_owned();
+    s = abs_path.replace_all(&s, "<path>").into_owned();
+    s = win_path.replace_all(&s, "<path>").into_owned();
+    s = hex32.replace_all(&s, "<r2-account>").into_owned();
     s.chars().take(max_chars).collect()
 }
 
