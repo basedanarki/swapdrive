@@ -9,7 +9,7 @@ Checks the crash-safety and concurrency invariants of SwapDrive's upload, WAL ev
 
 ## Coverage record
 
-- **Sync commit:** `6d8e6599f32057092d96ae0b4b2d6c387fa38e06`
+- **Sync commit:** `c4a958770d9e9e2a0e11877f6c43f2c89386cd23`
 - **Model files:**
   - `.agents/skills/offload-durability/spec/OffloadDurability.tla`
   - `.agents/skills/offload-durability/spec/OffloadDurability.cfg`
@@ -24,7 +24,7 @@ Checks the crash-safety and concurrency invariants of SwapDrive's upload, WAL ev
 Check whether a branch touched covered code before editing or merging:
 
 ```sh
-git diff --name-only 6d8e6599f32057092d96ae0b4b2d6c387fa38e06 -- src/engine.rs src/stub.rs src/apfs.rs src/remote.rs src/db.rs
+git diff --name-only c4a958770d9e9e2a0e11877f6c43f2c89386cd23 -- src/engine.rs src/stub.rs src/apfs.rs src/remote.rs src/db.rs
 ```
 
 If either file changed in the functions above, confirm the TLA+ actions in `OffloadDurability.tla` still match the exact indivisible steps in Rust before trusting a run. Move the sync commit forward only after confirming the spec describes the code at the new commit.

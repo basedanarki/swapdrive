@@ -10,6 +10,7 @@
   <a href="#quick-start"><strong>Quick Start</strong></a> ·
   <a href="https://crates.io/crates/swapdrive">crates.io</a> ·
   <a href="https://github.com/basedanarki/swapdrive/releases">Releases</a> ·
+  <a href="./CHANGELOG.md">Changelog</a> ·
   <a href="./STANDARDS.md">Safety Spec</a> ·
   <a href="https://x.com/basedanarki">Follow me on X</a>
 </p>
@@ -91,6 +92,13 @@ swapdrive ls work/ --stubs-only
 swapdrive info work/renders/shot01.mp4
 swapdrive mv work/renders/old.mp4 work/renders/new.mp4
 swapdrive rm work/renders/unused.mp4 --execute
+
+# Discover commands/schemas and pipe filtered paths cleanly (Unix-composable)
+swapdrive search "evict" --json
+swapdrive describe push --json
+swapdrive explain policies
+swapdrive ls --state hot --policy offload --sort size --desc --limit 10 --paths-only \
+  | swapdrive push --from-stdin --evict --execute --json
 
 # One-shot maintenance: reconcile WAL + sync mirrors + enforce hot cap + local GC
 swapdrive auto --execute
@@ -189,14 +197,14 @@ Every subcommand supports global `--json` and inline config overrides (`--set tr
 | ---: | --- | --- |
 | `0` | - | Success |
 | `1` | `remote` / `missing` / `error` | Transient network error, missing target, or partial failure |
-| `2` | `refused` | Policy refusal, active lock, or `.swapdrive/STOP` kill switch set |
+| `2` | `refused` / `lock_busy` / `stopped` / `usage` / `config` | Policy refusal, active lock, `.swapdrive/STOP` kill switch, invalid args, or bad config |
 | `3` | `auth` | Missing or invalid credentials |
 | `4` | `disk_floor` | Restore would breach `budget.min_host_free_bytes` |
 | `5` | `conflict` | Conditional-create (`If-None-Match: *`) conflict or CAS integrity mismatch |
 
 ## "Wait, what are you selling me?"
 
-Nothing. SwapDrive is MIT licensed, runs locally as a single ~12 MB Rust binary, and talks directly to your own Cloudflare R2, Backblaze B2, AWS S3, self-hosted S3-compatible bucket, or Google Drive account. No account and no hosted proxy.
+Nothing. SwapDrive is MIT licensed, runs locally as a single ~14 MB Rust binary, and talks directly to your own Cloudflare R2, Backblaze B2, AWS S3, self-hosted S3-compatible bucket, or Google Drive account. No account and no hosted proxy.
 
 **Anonymous telemetry (opt-out, zero PII):** To focus filetype, OS, and provider speed optimizations on what users actually run, SwapDrive sends at most one gzipped ping per active day after a one-time notice (<1 KB/day, ~300 KB/year of gzipped payload per drive even when swapping 10+ TB; random rotatable local ID + coarse buckets; zero paths, names, or secrets; nothing sent on first run). Run `swapdrive insights` for your own local report, inspect exact JSON with `swapdrive telemetry preview`, or opt out anytime with `swapdrive telemetry disable` or `DO_NOT_TRACK=1` (full schema, 50-machine reporting floor, and collector code in [docs/telemetry.md](docs/telemetry.md)).
 
