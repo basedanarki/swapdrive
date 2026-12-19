@@ -1,4 +1,4 @@
-use crate::auth::resolve_credentials;
+use crate::auth::{bucket_for_backend, resolve_credentials};
 use crate::config::{BackendKind, SwapConfig, MountEngine};
 use crate::error::SwapError;
 use anyhow::{Context, Result};
@@ -177,10 +177,7 @@ pub fn start_mount(root: &Path, cfg: &SwapConfig, cfg_path: &Path) -> Result<Mou
     }
 
     let creds = resolve_credentials(&cfg.auth.ro, cfg.backend.endpoint.as_deref())?;
-    let bucket = creds
-        .bucket_override
-        .clone()
-        .unwrap_or_else(|| cfg.backend.bucket.clone());
+    let bucket = bucket_for_backend(&creds, &cfg.backend.bucket)?;
     let region = creds
         .region_override
         .clone()

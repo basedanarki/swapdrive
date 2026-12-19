@@ -1,5 +1,5 @@
 use crate::apfs::{host_free_bytes, private_bytes};
-use crate::auth::check_auth;
+use crate::auth::check_auth_for_bucket;
 use crate::config::{DriveRegistry, Preset, SwapConfig};
 use crate::db::StateDb;
 #[cfg(target_os = "macos")]
@@ -1940,8 +1940,38 @@ pub async fn run_doctor(
             );
         }
     } else {
-        let ro = check_auth("ro", &cfg.auth.ro, cfg.backend.endpoint.as_deref());
-        let rw = check_auth("rw", &cfg.auth.rw, cfg.backend.endpoint.as_deref());
+        let exp_bucket = matches!(
+            cfg.backend.kind,
+            crate::config::BackendKind::R2 | crate::config::BackendKind::S3
+        )
+        .then_some(cfg.backend.bucket.as_str());
+        let ro = check_auth_for_bucket(
+            "ro",
+            &cfg.auth.ro,
+            cfg.backend.endpoint.as_deref(),
+            exp_bucket,
+            Some(&cfg.drive.name),
+        );
+        let rw = check_auth_for_bucket(
+            "rw",
+            &cfg.auth.rw,
+            cfg.backend.endpoint.as_deref(),
+            exp_bucket,
+            Some(&cfg.drive.name),
+        );
+        let rw_fix = if cfg.auth.rw.env_file.as_deref().is_some_and(|s| !s.is_empty()) {
+            "swapdrive auth set-env --role rw"
+        } else if cfg
+            .auth
+            .rw
+            .keychain_prefix
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            "swapdrive auth set-keychain --role rw"
+        } else {
+            "swapdrive auth status"
+        };
         if ro.available && rw.available {
             push(
                 "auth",
@@ -1949,16 +1979,27 @@ pub async fn run_doctor(
                 format!("ro={} rw={}", ro.configured_source, rw.configured_source),
                 None,
             );
+        } else if ro.available && rw.bucket_isolated == Some(false) {
+            push(
+                "auth",
+                "fail",
+                format!(
+                    "ro={} ok; rw failed bucket isolation ({})",
+                    ro.configured_source,
+                    rw.note.unwrap_or_default()
+                ),
+                Some(rw_fix.into()),
+            );
         } else if ro.available {
             push(
                 "auth",
                 "warn",
                 format!(
-                    "ro={} ok; rw unavailable ({})",
+                    "ro={} ok (read-only fallback active); rw unavailable ({})",
                     ro.configured_source,
                     rw.note.unwrap_or_default()
                 ),
-                Some("swapdrive auth status".into()),
+                Some(rw_fix.into()),
             );
         } else {
             push(

@@ -757,14 +757,27 @@ impl FeedbackCategory {
 
 #[derive(Subcommand)]
 enum AuthAction {
-    /// Check credential availability and (for Google Drive) connected profile quotas
+    /// Check credential availability, bucket isolation, and optional live read/write readiness
     Status {
         /// Query live Google Drive storageQuota from `/drive/v3/about`
         #[arg(long)]
         refresh: bool,
+        /// Probe live bucket authorization for configured ro/rw credentials (non-mutating HEAD)
+        #[arg(long)]
+        verify: bool,
+        /// Also verify rw write + SHA-256 readback + cleanup using a temporary probe key (implies --verify)
+        #[arg(long)]
+        write_canary: bool,
     },
-    /// Store access key, secret key, and endpoint in macOS Keychain (3 lines on stdin)
-    #[command(after_help = "Mutation mode: writes credentials into macOS Keychain immediately.\n\nExamples:\n  printf '%s\\n%s\\n%s\\n' \"$AK\" \"$SK\" \"$EP\" | swapdrive auth set-keychain --role ro")]
+    /// Write a chmod 0600 bucket-bound env file for [auth.ro] or [auth.rw] (3 lines on stdin)
+    #[command(after_help = "Mutation mode: writes a chmod 0600 bucket-bound env file immediately and refuses cross-bucket token reuse.\n\nExamples:\n  printf '%s\\n%s\\n%s\\n' \"$AK\" \"$SK\" \"$EP\" | swapdrive auth set-env --role rw")]
+    SetEnv {
+        /// Credential role to store
+        #[arg(long, value_enum, default_value_t = AuthRole::Rw)]
+        role: AuthRole,
+    },
+    /// Store bucket-bound access key, secret key, and endpoint in macOS Keychain (3 lines on stdin)
+    #[command(after_help = "Mutation mode: writes bucket-bound credentials into macOS Keychain immediately and refuses cross-bucket token reuse.\n\nExamples:\n  printf '%s\\n%s\\n%s\\n' \"$AK\" \"$SK\" \"$EP\" | swapdrive auth set-keychain --role ro")]
     SetKeychain {
         /// Credential role to store
         #[arg(long, value_enum, default_value_t = AuthRole::Ro)]
@@ -4415,8 +4428,12 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 }
                 Ok(0)
             }
-            AuthAction::Status { refresh } => {
-                let (cfg, _, _) = load_cfg_hook(cli, hook)?;
+            AuthAction::Status {
+                refresh,
+                verify,
+                write_canary,
+            } => {
+                let (cfg, _, root) = load_cfg_hook(cli, hook)?;
                 if cfg.backend.kind == config::BackendKind::Gdrive {
                     let configured = cfg.all_gdrive_profiles();
                     let mut rows = Vec::with_capacity(configured.len());
@@ -4527,21 +4544,252 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                     }
                     return Ok(if all_ok { 0 } else { 3 });
                 }
-                let ro = auth::check_auth("ro", &cfg.auth.ro, cfg.backend.endpoint.as_deref());
-                let rw = auth::check_auth("rw", &cfg.auth.rw, cfg.backend.endpoint.as_deref());
+                let exp_bucket = matches!(
+                    cfg.backend.kind,
+                    config::BackendKind::R2 | config::BackendKind::S3
+                )
+                .then_some(cfg.backend.bucket.as_str());
+                let ro = auth::check_auth_for_bucket(
+                    "ro",
+                    &cfg.auth.ro,
+                    cfg.backend.endpoint.as_deref(),
+                    exp_bucket,
+                    Some(&cfg.drive.name),
+                );
+                let rw = auth::check_auth_for_bucket(
+                    "rw",
+                    &cfg.auth.rw,
+                    cfg.backend.endpoint.as_deref(),
+                    exp_bucket,
+                    Some(&cfg.drive.name),
+                );
+
+                let do_verify = *verify || *write_canary;
+                let mut live_ro_ok: Option<bool> = None;
+                let mut live_ro_note: Option<String> = None;
+                let mut live_rw_ok: Option<bool> = None;
+                let mut live_rw_note: Option<String> = None;
+                let mut canary_ok: Option<bool> = None;
+                let mut canary_note: Option<String> = None;
+
+                if do_verify {
+                    if *write_canary && cfg.is_stop_present(&root) {
+                        return Err(error::SwapError::stopped(format!(
+                            "STOP file is present at {}; refusing auth write-canary",
+                            cfg.stop_file_display()
+                        )));
+                    }
+                    let probe_head_key =
+                        format!("{}_swapdrive_bench_tune_auth_ro_probe", cfg.normalized_prefix());
+                    let ro_client_opt = if ro.available {
+                        match remote::RemoteClient::connect_ro(&root, &cfg) {
+                            Ok(cli) => match cli.head(&probe_head_key).await {
+                                Ok(_) => {
+                                    live_ro_ok = Some(true);
+                                    Some(cli)
+                                }
+                                Err(e) => {
+                                    live_ro_ok = Some(false);
+                                    live_ro_note = Some(error::redact_sensitive(&format!("{e:#}")));
+                                    None
+                                }
+                            },
+                            Err(e) => {
+                                live_ro_ok = Some(false);
+                                live_ro_note = Some(error::redact_sensitive(&format!("{e:#}")));
+                                None
+                            }
+                        }
+                    } else {
+                        live_ro_ok = Some(false);
+                        live_ro_note = ro.note.clone();
+                        None
+                    };
+
+                    if rw.available {
+                        match remote::RemoteClient::connect_rw(&root, &cfg) {
+                            Ok(rw_cli) => {
+                                match rw_cli.head(&probe_head_key).await {
+                                    Ok(_) => live_rw_ok = Some(true),
+                                    Err(e) => {
+                                        live_rw_ok = Some(false);
+                                        live_rw_note =
+                                            Some(error::redact_sensitive(&format!("{e:#}")));
+                                    }
+                                }
+                                if *write_canary {
+                                    use sha2::Digest;
+                                    let ckey = format!(
+                                        "{}_swapdrive_bench_tune_auth_canary_{}",
+                                        cfg.normalized_prefix(),
+                                        uuid::Uuid::new_v4().simple()
+                                    );
+                                    let payload = bytes::Bytes::from_static(
+                                        b"swapdrive-bucket-scoped-auth-canary-v1\n",
+                                    );
+                                    let exp_sha = hex::encode(sha2::Sha256::digest(&payload));
+                                    let put_res = rw_cli
+                                        .put_bytes_with_spec(
+                                            payload.clone(),
+                                            &ckey,
+                                            &exp_sha,
+                                            "text/plain",
+                                            remote::UploadSpec {
+                                                pinned_profile: None,
+                                                conflict_policy: remote::ConflictPolicy::Overwrite,
+                                                storage_class: cfg.backend.storage_class,
+                                            },
+                                        )
+                                        .await;
+                                    match put_res {
+                                        Ok(_) => {
+                                            let reader = ro_client_opt.as_ref().unwrap_or(&rw_cli);
+                                            let rb = reader
+                                                .readback_sha256_on_profile(
+                                                    &ckey,
+                                                    Some(payload.len() as u64),
+                                                    None,
+                                                )
+                                                .await;
+                                            let del = rw_cli.delete_probe_object(&ckey, None).await;
+                                            match (rb, del) {
+                                                (Ok((got_sha, got_len)), Ok(()))
+                                                    if got_sha == exp_sha
+                                                        && got_len == payload.len() as u64 =>
+                                                {
+                                                    let gone =
+                                                        rw_cli.head(&ckey).await.ok().flatten().is_none();
+                                                    if gone {
+                                                        canary_ok = Some(true);
+                                                        live_rw_ok = Some(true);
+                                                        live_rw_note = None;
+                                                    } else {
+                                                        canary_ok = Some(false);
+                                                        canary_note = Some(
+                                                            "canary object still present after delete"
+                                                                .into(),
+                                                        );
+                                                    }
+                                                }
+                                                (Ok((got_sha, got_len)), Ok(())) => {
+                                                    canary_ok = Some(false);
+                                                    canary_note = Some(format!(
+                                                        "canary readback mismatch ({got_len}B, sha={})",
+                                                        &got_sha[..12.min(got_sha.len())]
+                                                    ));
+                                                }
+                                                (Err(e), _) => {
+                                                    canary_ok = Some(false);
+                                                    canary_note = Some(format!(
+                                                        "canary readback failed: {}",
+                                                        error::redact_sensitive(&format!("{e:#}"))
+                                                    ));
+                                                }
+                                                (_, Err(e)) => {
+                                                    canary_ok = Some(false);
+                                                    canary_note = Some(format!(
+                                                        "canary cleanup failed: {}",
+                                                        error::redact_sensitive(&format!("{e:#}"))
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = rw_cli.delete_probe_object(&ckey, None).await;
+                                            canary_ok = Some(false);
+                                            live_rw_ok = Some(false);
+                                            canary_note = Some(format!(
+                                                "canary put failed: {}",
+                                                error::redact_sensitive(&format!("{e:#}"))
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                live_rw_ok = Some(false);
+                                live_rw_note = Some(error::redact_sensitive(&format!("{e:#}")));
+                                if *write_canary {
+                                    canary_ok = Some(false);
+                                    canary_note = live_rw_note.clone();
+                                }
+                            }
+                        }
+                    } else {
+                        live_rw_ok = Some(false);
+                        live_rw_note = rw.note.clone();
+                        if *write_canary {
+                            canary_ok = Some(false);
+                            canary_note = rw.note.clone();
+                        }
+                    }
+                }
+
+                let read_ready = live_ro_ok.unwrap_or(ro.available);
+                let write_ready = if *write_canary {
+                    canary_ok.unwrap_or(false)
+                } else {
+                    live_rw_ok.unwrap_or(rw.available)
+                };
+                let provisioning_hint = if !write_ready && exp_bucket.is_some() {
+                    let store_cmd = if cfg.auth.rw.env_file.as_deref().is_some_and(|s| !s.is_empty())
+                    {
+                        "swapdrive auth set-env --role rw"
+                    } else if cfg
+                        .auth
+                        .rw
+                        .keychain_prefix
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        "swapdrive auth set-keychain --role rw"
+                    } else {
+                        "swapdrive auth set-env --role rw"
+                    };
+                    Some(format!(
+                        "Create a bucket-scoped R2/S3 Object Read & Write token limited strictly to bucket {:?} (never reuse another bucket's token), store it with `{store_cmd}`, then run `swapdrive auth status --verify --write-canary`.",
+                        cfg.backend.bucket
+                    ))
+                } else {
+                    None
+                };
+
                 if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({"ro": ro, "rw": rw}))?
-                    );
+                    let mut obj = serde_json::json!({
+                        "bucket": cfg.backend.bucket,
+                        "read_ready": read_ready,
+                        "write_ready": write_ready,
+                        "ro": ro,
+                        "rw": rw,
+                    });
+                    if do_verify {
+                        obj["live"] = serde_json::json!({
+                            "ro_ok": live_ro_ok,
+                            "ro_note": live_ro_note,
+                            "rw_ok": live_rw_ok,
+                            "rw_note": live_rw_note,
+                            "write_canary_ok": canary_ok,
+                            "write_canary_note": canary_note,
+                        });
+                    }
+                    if let Some(ref hint) = provisioning_hint {
+                        obj["provisioning_hint"] = serde_json::json!(hint);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&obj)?);
                 } else {
                     for c in [&ro, &rw] {
+                        let bound_sfx = match (&c.bucket_bound, c.bucket_isolated) {
+                            (Some(b), Some(true)) => format!(" bucket={b}"),
+                            (Some(b), Some(false)) => format!(" bucket={b}(MISMATCH)"),
+                            _ => String::new(),
+                        };
                         let base = format!(
-                            "{:<3} available={:<5} source={} resolved={}",
+                            "{:<3} available={:<5} source={} resolved={}{}",
                             c.role,
                             c.available,
                             c.configured_source,
                             c.resolved_from.as_deref().unwrap_or("-"),
+                            bound_sfx,
                         );
                         if let Some(ref n) = c.note {
                             let combined = format!("{base} ({n})");
@@ -4555,8 +4803,121 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             println!("{}", base);
                         }
                     }
+                    if do_verify {
+                        println!(
+                            "live ro_ok={} rw_ok={}{}",
+                            live_ro_ok.unwrap_or(false),
+                            live_rw_ok.unwrap_or(false),
+                            canary_ok
+                                .map(|b| format!(" write_canary_ok={b}"))
+                                .unwrap_or_default()
+                        );
+                        if let Some(ref n) = live_ro_note {
+                            println!("  ro live note: {n}");
+                        }
+                        if let Some(ref n) = live_rw_note {
+                            println!("  rw live note: {n}");
+                        }
+                        if let Some(ref n) = canary_note {
+                            println!("  canary note:  {n}");
+                        }
+                    }
+                    if let Some(ref hint) = provisioning_hint {
+                        println!("next: {hint}");
+                    }
                 }
-                Ok(if ro.available { 0 } else { 3 })
+                let ok = if *write_canary {
+                    read_ready && write_ready
+                } else {
+                    read_ready
+                };
+                Ok(if ok { 0 } else { 3 })
+            }
+            AuthAction::SetEnv { role } => {
+                let (cfg, _, _) = load_cfg_hook(cli, hook)?;
+                let role_str = role.as_str();
+                let spec = match role {
+                    AuthRole::Ro => &cfg.auth.ro,
+                    AuthRole::Rw => &cfg.auth.rw,
+                };
+                let raw_env_path = spec
+                    .env_file
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        error::SwapError::config(format!(
+                            "env_file is not set for [auth.{role_str}] in swapdrive.toml"
+                        ))
+                    })?;
+                if cfg.backend.bucket.trim().is_empty() {
+                    return Err(error::SwapError::config(
+                        "backend.bucket must be set in swapdrive.toml before writing a bucket-scoped env file",
+                    ));
+                }
+                if !cli.json {
+                    eprintln!(
+                        "Enter 3 lines on stdin: ACCESS_KEY_ID, SECRET_ACCESS_KEY, ENDPOINT (https://...)"
+                    );
+                }
+                let mut lines = io::stdin().lock().lines();
+                let ak = lines
+                    .next()
+                    .transpose()?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let sk = lines
+                    .next()
+                    .transpose()?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let ep = lines
+                    .next()
+                    .transpose()?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                auth::validate_https_endpoint(&ep)?;
+                if ak.is_empty() || sk.is_empty() {
+                    return Err(error::SwapError::auth("empty access key or secret key"));
+                }
+                auth::ensure_no_cross_bucket_key_reuse(
+                    &ak,
+                    &cfg.backend.bucket,
+                    Some(&cfg.drive.name),
+                )?;
+                let env_path = auth::expand_tilde(raw_env_path);
+                let region_opt = (!cfg.backend.region.trim().is_empty())
+                    .then_some(cfg.backend.region.as_str());
+                auth::write_env_file_scoped(
+                    &env_path,
+                    &ak,
+                    &sk,
+                    &ep,
+                    &cfg.backend.bucket,
+                    region_opt,
+                )?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "stored": true,
+                            "role": role_str,
+                            "env_file": env_path.display().to_string(),
+                            "bucket": cfg.backend.bucket,
+                            "mode": "0600",
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "wrote chmod 0600 bucket-scoped env file {} (role={}, bucket={})",
+                        env_path.display(),
+                        role_str,
+                        cfg.backend.bucket
+                    );
+                }
+                Ok(0)
             }
             AuthAction::SetKeychain { role } => {
                 let (cfg, _, _) = load_cfg_hook(cli, hook)?;
@@ -4602,9 +4963,19 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                 if ak.is_empty() || sk.is_empty() {
                     return Err(error::SwapError::auth("empty access key or secret key"));
                 }
+                auth::ensure_no_cross_bucket_key_reuse(
+                    &ak,
+                    &cfg.backend.bucket,
+                    Some(&cfg.drive.name),
+                )?;
                 auth::keychain_set(&format!("{pfx}-access-key-id"), &ak)?;
                 auth::keychain_set(&format!("{pfx}-secret-access-key"), &sk)?;
                 auth::keychain_set(&format!("{pfx}-endpoint"), &ep)?;
+                let mut items = 3usize;
+                if !cfg.backend.bucket.trim().is_empty() {
+                    auth::keychain_set(&format!("{pfx}-bucket"), &cfg.backend.bucket)?;
+                    items = 4;
+                }
                 if cli.json {
                     println!(
                         "{}",
@@ -4612,11 +4983,15 @@ async fn run(cli: &Cli, hook: &mut TelemetryHook) -> Result<i32> {
                             "stored": true,
                             "role": role_str,
                             "keychain_prefix": pfx,
-                            "items": 3,
+                            "bucket": cfg.backend.bucket,
+                            "items": items,
                         }))?
                     );
                 } else {
-                    println!("stored 3 items in macOS Keychain under {pfx}-*");
+                    println!(
+                        "stored {items} bucket-scoped items in macOS Keychain under {pfx}-* (bucket={})",
+                        cfg.backend.bucket
+                    );
                 }
                 Ok(0)
             }

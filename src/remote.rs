@@ -1,5 +1,5 @@
 use crate::apfs::{open_file_nofollow_walk, open_nofollow_readonly};
-use crate::auth::{resolve_credentials, S3Credentials};
+use crate::auth::{bucket_for_backend, resolve_credentials, S3Credentials};
 use crate::config::{
     BackendKind, EffectiveTransferTuning, StorageClass, SwapConfig, TransferEngine, VerifyAfterPut,
 };
@@ -428,10 +428,7 @@ impl RemoteClient {
 
         let spec = if write { &cfg.auth.rw } else { &cfg.auth.ro };
         let creds = resolve_credentials(spec, cfg.backend.endpoint.as_deref())?;
-        let bucket = creds
-            .bucket_override
-            .clone()
-            .unwrap_or_else(|| cfg.backend.bucket.clone());
+        let bucket = bucket_for_backend(&creds, &cfg.backend.bucket)?;
 
         if cfg.transfer.engine == TransferEngine::Rclone {
             return Ok(Self {
@@ -2803,10 +2800,7 @@ impl RemoteClient {
             return Err(last_missing.unwrap_or_else(|| SwapError::missing(key)));
         }
         let creds = resolve_credentials(&cfg.auth.ro, cfg.backend.endpoint.as_deref())?;
-        let bucket = creds
-            .bucket_override
-            .clone()
-            .unwrap_or_else(|| cfg.backend.bucket.clone());
+        let bucket = bucket_for_backend(&creds, &cfg.backend.bucket)?;
         let region = creds
             .region_override
             .clone()

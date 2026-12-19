@@ -5675,3 +5675,217 @@ fn set_mtime_secs(p: &Path, (sec, nsec): (i64, i64)) {
     let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
     assert_eq!(rc, 0, "utimensat failed");
 }
+
+#[test]
+fn auth_bucket_scoped_provisioning_anti_reuse_and_verify_canary() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let other_root = tmp.path().join("other-drive");
+    let target_root = tmp.path().join("archive-drive");
+    fs::create_dir_all(&other_root).unwrap();
+    fs::create_dir_all(&target_root).unwrap();
+
+    let other_rw_env = home.path().join(".config/other-drive/r2-rw.env");
+    let target_ro_env = home.path().join(".config/archive-drive/r2-ro.env");
+    let target_rw_env = home.path().join(".config/archive-drive/r2-rw.env");
+    fs::create_dir_all(other_rw_env.parent().unwrap()).unwrap();
+    fs::create_dir_all(target_ro_env.parent().unwrap()).unwrap();
+
+    // Another registered drive holds a key bound to `other-bucket`.
+    fs::write(
+        &other_rw_env,
+        "R2_ACCESS_KEY_ID=AK_OTHER_BUCKET_111\nR2_SECRET_ACCESS_KEY=SK_OTHER_111\nR2_ENDPOINT=https://example.r2.cloudflarestorage.com\nR2_BUCKET=other-bucket\n",
+    )
+    .unwrap();
+    fs::set_permissions(&other_rw_env, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        other_root.join("swapdrive.toml"),
+        format!(
+            "version = 1\n[drive]\nname = \"other-drive\"\nroot = \".\"\n[backend]\nkind = \"r2\"\nbucket = \"other-bucket\"\nregion = \"auto\"\n[auth.ro]\nsource = \"env_file\"\nenv_file = \"{}\"\n[auth.rw]\nsource = \"env_file\"\nenv_file = \"{}\"\n",
+            other_rw_env.display(),
+            other_rw_env.display(),
+        ),
+    )
+    .unwrap();
+
+    // Target drive has a valid RO credential for `archive-bucket`, and NO RW credential yet.
+    fs::write(
+        &target_ro_env,
+        "R2_ACCESS_KEY_ID=AK_ARCHIVE_RO_222\nR2_SECRET_ACCESS_KEY=SK_ARCHIVE_RO_222\nR2_ENDPOINT=https://example.r2.cloudflarestorage.com\nR2_BUCKET=archive-bucket\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_ro_env, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        target_root.join("swapdrive.toml"),
+        format!(
+            "version = 1\n[drive]\nname = \"archive-drive\"\nroot = \".\"\n[backend]\nkind = \"r2\"\nbucket = \"archive-bucket\"\nregion = \"auto\"\n[auth.ro]\nsource = \"env_file\"\nenv_file = \"{}\"\n[auth.rw]\nsource = \"env_file\"\nenv_file = \"{}\"\n[budget]\nmin_host_free_bytes = \"1MiB\"\n",
+            target_ro_env.display(),
+            target_rw_env.display(),
+        ),
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.path().join(".config/swapdrive")).unwrap();
+    fs::write(
+        home.path().join(".config/swapdrive/drives.toml"),
+        format!(
+            "[drives]\nother-drive = \"{}\"\narchive-drive = \"{}\"\n",
+            other_root.join("swapdrive.toml").display(),
+            target_root.join("swapdrive.toml").display(),
+        ),
+    )
+    .unwrap();
+
+    let run_in_home = |cwd: &Path, args: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = Command::new(cold_bin());
+        cmd.current_dir(cwd)
+            .env("HOME", home.path())
+            .env("SWAPDRIVE_NO_TELEMETRY", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(data) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Read-only fallback: auth status exits 0 when RO is ready and RW is missing, with provisioning hint.
+    let st1 = run_in_home(&target_root, &["auth", "status", "--json"], None);
+    assert!(st1.status.success(), "RO fallback should exit 0: {}", String::from_utf8_lossy(&st1.stdout));
+    let j1: Value = serde_json::from_slice(&st1.stdout).unwrap();
+    assert_eq!(j1["bucket"], "archive-bucket");
+    assert_eq!(j1["read_ready"], true);
+    assert_eq!(j1["write_ready"], false);
+    assert_eq!(j1["ro"]["bucket_bound"], "archive-bucket");
+    assert_eq!(j1["ro"]["bucket_isolated"], true);
+    assert!(j1["provisioning_hint"]
+        .as_str()
+        .unwrap()
+        .contains("swapdrive auth set-env --role rw"));
+
+    // 2. Attempting to provision `other-drive`'s access key into `archive-drive` MUST fail closed (exit 3).
+    let bad_set = run_in_home(
+        &target_root,
+        &["auth", "set-env", "--role", "rw", "--json"],
+        Some("AK_OTHER_BUCKET_111\nSK_OTHER_111\nhttps://example.r2.cloudflarestorage.com\n"),
+    );
+    assert_eq!(
+        bad_set.status.code(),
+        Some(3),
+        "cross-bucket token reuse must be refused: {}",
+        String::from_utf8_lossy(&bad_set.stdout)
+    );
+    assert!(!target_rw_env.exists(), "refused set-env must not write env file");
+
+    // 3. Provisioning a dedicated bucket-scoped RW key succeeds, binds R2_BUCKET, and sets mode 0600.
+    let ok_set = run_in_home(
+        &target_root,
+        &["auth", "set-env", "--role", "rw", "--json"],
+        Some("AK_ARCHIVE_RW_333\nSK_ARCHIVE_RW_333\nhttps://example.r2.cloudflarestorage.com\n"),
+    );
+    assert!(
+        ok_set.status.success(),
+        "dedicated set-env should succeed: {}",
+        String::from_utf8_lossy(&ok_set.stdout)
+    );
+    let md = fs::symlink_metadata(&target_rw_env).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o600);
+    let body = fs::read_to_string(&target_rw_env).unwrap();
+    assert!(body.contains("R2_BUCKET=archive-bucket\n"));
+
+    let st2 = run_in_home(&target_root, &["auth", "status", "--json"], None);
+    assert!(st2.status.success());
+    let j2: Value = serde_json::from_slice(&st2.stdout).unwrap();
+    assert_eq!(j2["read_ready"], true);
+    assert_eq!(j2["write_ready"], true);
+    assert_eq!(j2["rw"]["bucket_bound"], "archive-bucket");
+    assert_eq!(j2["rw"]["bucket_isolated"], true);
+
+    // 4. Tampering R2_BUCKET in rw env file immediately breaks isolation in `auth status` and `doctor`.
+    fs::write(
+        &target_rw_env,
+        "R2_ACCESS_KEY_ID=AK_ARCHIVE_RW_333\nR2_SECRET_ACCESS_KEY=SK_ARCHIVE_RW_333\nR2_ENDPOINT=https://example.r2.cloudflarestorage.com\nR2_BUCKET=other-bucket\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_rw_env, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let st3 = run_in_home(&target_root, &["auth", "status", "--json"], None);
+    let j3: Value = serde_json::from_slice(&st3.stdout).unwrap();
+    assert_eq!(j3["read_ready"], true);
+    assert_eq!(j3["write_ready"], false);
+    assert_eq!(j3["rw"]["available"], false);
+    assert_eq!(j3["rw"]["bucket_isolated"], false);
+
+    let doc = run_in_home(&target_root, &["doctor", "--json"], None);
+    let dj: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(dj["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "auth" && c["status"] == "fail"));
+
+    // 5. Live `--verify --write-canary` on local backend verifies put + SHA-256 readback + cleanup,
+    // and respects `.swapdrive/STOP` (exit 2).
+    let local_root = tmp.path().join("local-canary");
+    fs::create_dir_all(&local_root).unwrap();
+    setup_local_drive(&local_root, "");
+
+    let canary = run_in_home(
+        &local_root,
+        &["auth", "status", "--verify", "--write-canary", "--json"],
+        None,
+    );
+    assert!(
+        canary.status.success(),
+        "live write-canary should succeed on local backend: {}",
+        String::from_utf8_lossy(&canary.stdout)
+    );
+    let cj: Value = serde_json::from_slice(&canary.stdout).unwrap();
+    assert_eq!(cj["read_ready"], true);
+    assert_eq!(cj["write_ready"], true);
+    assert_eq!(cj["live"]["ro_ok"], true);
+    assert_eq!(cj["live"]["rw_ok"], true);
+    assert_eq!(cj["live"]["write_canary_ok"], true);
+
+    // Verify 0 leftover canary files anywhere under local-remote (empty prefix subdir is fine).
+    let remote_dir = local_root.join(".swapdrive/local-remote");
+    let mut stack = vec![remote_dir];
+    let mut leftover_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    leftover_files += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(leftover_files, 0, "canary object must be cleaned up cleanly");
+
+    // STOP file must block `--write-canary` with exit 2.
+    fs::create_dir_all(local_root.join(".swapdrive")).unwrap();
+    fs::write(local_root.join(".swapdrive/STOP"), "halted\n").unwrap();
+    let stopped = run_in_home(
+        &local_root,
+        &["auth", "status", "--verify", "--write-canary", "--json"],
+        None,
+    );
+    assert_eq!(stopped.status.code(), Some(2));
+}
