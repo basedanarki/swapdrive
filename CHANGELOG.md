@@ -2,7 +2,7 @@
 
 All notable changes to SwapDrive are documented in this file.
 
-## [0.4.0] - 2026-12-16
+## [0.4.0] - 2026-12-20
 
 ### Added
 
@@ -32,6 +32,7 @@ All notable changes to SwapDrive are documented in this file.
 - **Hot-path performance:** Pre-canonicalized `DrivePaths` with verified-parent symlink caching (`src/paths.rs`), shared Rayon pool reuse, zero-regex default secret/volatile filename matchers, lazy binary-skipping default secret content scans, single-transaction transfer sample batching, 128-entry remote index flush batches, fast v2 SQLite open, parallel `verify` and `pull --dry-run` stub checks, and zero-Tokio sync dispatch for local commands.
 - **Durability and security hardening:**
   - Formal TLA+ verification via `everystate` covering upload/WAL eviction/crash reconciliation/concurrent pull (`OffloadDurability.tla`, 8/8 invariants) and telemetry consent/rate-limiting (`TelemetryConsent.tla`, 6/6 invariants).
+  - Bucket-scoped credential provisioning and verification: `swapdrive auth set-env --role ro|rw` (atomic no-symlink `0600` env-file writer with locked `R2_BUCKET`), macOS Keychain `{prefix}-bucket` binding in `set-keychain`, cross-bucket `access_key_id` reuse refusal (`exit 3`, also checked by `doctor`), and `swapdrive auth status --verify [--write-canary]` with `.swapdrive/STOP` enforcement and SHA-256 readback cleanup.
   - `ctime_ns`-aware re-hash detection catching same-size restored-mtime (`touch -r`) edits, backend-scoped `remote_index` isolation, stub bucket binding, O(1) root + per-operation `O_NOFOLLOW` checks on local remotes, narrowed default secret regexes with zero false positives on common repo filenames and docs, resilient `corrupt_stub` reporting in `ls`, `pin add` allowed under `.swapdrive/STOP`, active-drive-only `doctor`, and non-fatal warnings for unknown config keys.
 
 ## [0.3.0] - 2026-12-08

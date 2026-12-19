@@ -104,6 +104,10 @@ swapdrive ls --state hot --policy offload --sort size --desc --limit 10 --paths-
 swapdrive auto --execute
 swapdrive auto --push-cold --execute    # also upload + WAL-evict cold un-uploaded files above hot_cap_bytes
 
+# Bucket-scoped credentials (refuses cross-bucket key reuse, exit 3) and live round-trip canary
+swapdrive auth set-env --role rw        # atomic 0600 env file with R2_BUCKET locked to this drive
+swapdrive auth status --verify --write-canary
+
 # Read-only remote inventory (RO credentials only), local workload insights (JSON or branded HTML), and feedback
 swapdrive remote inventory --json
 swapdrive insights --json
